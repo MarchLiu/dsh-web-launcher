@@ -44,6 +44,10 @@ window.__ModuleLoader__.load({
         'label.command': 'Boot command',
         'label.isolation': 'Isolated env keys',
         'label.path': 'PATH head',
+        'label.platform': 'Platform',
+        'source.config': 'from config',
+        'source.env': 'from env',
+        'source.platform': 'platform default',
         'entry.title': 'Access URL',
         'entry.badge.live': 'Live',
         'entry.badge.pending': 'Unverified',
@@ -59,7 +63,7 @@ window.__ModuleLoader__.load({
         'entry.emptyHint': 'Start the server; the access URL appears here and stays for later re-entry.',
         'entry.emptyRunning': 'The server is running, but no access URL has been found yet. Wait a moment and press Refresh, or check the log below.',
         'foreign.hint': 'An external dsh web process is listening. Because its command line matches `dsh web`, Restart or Stop may take it over; Start will replace it.',
-        'degraded.hint': 'Process inspection is unavailable (`ps` was denied), so the pid record is trusted as-is. Start and stop still work; taking over an external listener is refused.',
+        'degraded.hint': 'Process or port inspection is unavailable (`ps`/`lsof` was denied on macOS and Linux, PowerShell/`netstat` on Windows), so the pid record is trusted as-is. Start and stop still work; taking over an external listener is refused.',
         'log.title': 'Log tail',
         'log.auto': 'Auto refresh',
         'log.reload': 'Reload',
@@ -94,6 +98,10 @@ window.__ModuleLoader__.load({
         'label.command': '启动命令',
         'label.isolation': '隔离环境变量',
         'label.path': 'PATH 前缀',
+        'label.platform': '平台',
+        'source.config': '来自配置',
+        'source.env': '来自环境变量',
+        'source.platform': '平台默认值',
         'entry.title': '访问地址',
         'entry.badge.live': '有效',
         'entry.badge.pending': '未验证',
@@ -109,7 +117,7 @@ window.__ModuleLoader__.load({
         'entry.emptyHint': '启动服务后，访问地址会固定显示在这里，方便随时重新进入。',
         'entry.emptyRunning': '服务已运行，但暂时没有从日志中找到访问地址。稍等后点「刷新」，或检查下方日志。',
         'foreign.hint': '当前有一个外部 dsh web 进程在监听。由于其命令行匹配 `dsh web`，重启/停止可以接管它，启动也会先替换它。',
-        'degraded.hint': '进程信息不可用（`ps` 被拒绝），当前直接信任 pid 记录。启动/停止仍可用；不会接管外部监听进程。',
+        'degraded.hint': '进程或端口信息不可用（macOS/Linux 上的 `ps`/`lsof`，Windows 上的 PowerShell/`netstat` 被拒绝），当前直接信任 pid 记录。启动/停止仍可用；不会接管外部监听进程。',
         'log.title': '日志末尾',
         'log.auto': '自动刷新',
         'log.reload': '重新加载',
@@ -519,13 +527,20 @@ a.dswm-btn{display:inline-flex;align-items:center;text-decoration:none;}
         h('dt', { key: `${label}-k` }, label),
         h('dd', { key: `${label}-v`, className: code ? 'dswm-code' : undefined }, value),
       );
+      // Which layer supplied the boot command is the first thing to check when
+      // an installation overrides the platform default.
+      const commandSource = status?.config?.commandSource;
+      const commandSourceLabel = commandSource ? t(`source.${commandSource}`) : null;
+      row(t('label.platform'), status ? String(status.platform ?? '—') : '—', true);
       row(t('label.port'), status ? `${status.target.host}:${status.target.port}` : '—', true);
       row(t('label.pid'), pidText);
       row(t('label.uptime'), status ? formatUptime(status.uptimeSeconds) : '—');
       row(t('label.http'), status ? (status.httpStatus ? `HTTP ${status.httpStatus}` : status.listening ? 'listening' : '—') : '—');
       row(t('label.profile'), status ? status.target.profileDir : '—', true);
       row(t('label.log'), status ? status.target.logFile : '—', true);
-      row(t('label.command'), status ? status.target.command.join(' ') : '—', true);
+      row(t('label.command'), status
+        ? `${status.target.command.join(' ')}${commandSourceLabel ? ` · ${commandSourceLabel}` : ''}`
+        : '—', true);
       row(t('label.isolation'), status ? status.isolation.envKeys.join(', ') : '—', true);
       row(t('label.path'), status ? status.isolation.pathHead.join(' : ') : '—', true);
 

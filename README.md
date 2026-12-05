@@ -4,6 +4,10 @@
 `127.0.0.1:3080` 的那个 web GUI），提供启动 / 停止 / 重启 / 状态 / 日志，并在面板
 上**始终保留当前访问地址**（含 `?token=`），方便随时重新进入。
 
+支持 **macOS / Linux / Windows**：启动命令、PATH、环境变量、停止方式、进程与端口探测
+全部按平台选择（见「配置：平台默认值 + 安装覆盖」），任何安装都可以用自己的配置或
+`DSH_WEB_MANAGER_*` 环境变量覆盖这些默认值。
+
 ## 安装
 
 在 DSH Desktop 的设置 → Plugins 中按 npm 包名安装
@@ -66,29 +70,46 @@ Web UI。它不会因为日志变长、Desktop 重启或服务停止而消失。
 
 spawn 出的 web 进程：
 
-- `detached`（独立会话/setsid），Desktop 退出、插件重载都不会杀掉它；
+- `detached`（POSIX 上是 setsid，Windows 上是新进程组 + 隐藏控制台
+  `windowsHide`），Desktop 退出、插件重载都不会杀掉它；
 - 环境变量**逐项构造**，`process.env` 不会被整体继承——`DSH_PROFILE` /
   `DSH_SESSION_ID` / `DSH_WEB_URL` / `DSH_SHELL` / `NODE_COMPILE_CACHE` / Desktop
-  的 bin 目录一概不带。只有两项是**派生**而来的，别当成硬隔离：
+  的 bin 目录一概不带。按平台下发：
+  - 两个平台都有：`HOME`、`PATH`、`DSH_HOME`、`LANG`、`TERM`；
+  - macOS / Linux 额外只有 `SHELL`（默认 `/bin/zsh`、`/bin/bash`）；
+  - Windows 额外有 `USERPROFILE`、`SystemRoot`、`ComSpec`、`PATHEXT`、`TEMP`/`TMP`、
+    `APPDATA`、`LOCALAPPDATA`、`USERNAME`、`ProgramFiles` 一族（缺了这些，Node 子进程
+    找不到系统工具），并且**不下发 `SHELL`**。
+  只有两项是**派生**而来的，别当成硬隔离：
   - `PATH` = `pathPrefix` + 从 Desktop 的 PATH 里剔除 `dsh-desktop` / `desktop.app`
-    段后的剩余部分（所以 Homebrew、pnpm 等用户路径仍在）；
-  - `LANG` 沿用 Desktop 的取值（缺失时 `en_US.UTF-8`）；`SHELL` / `TERM` 固定。
+    段后的剩余部分（去重后拼接，分隔符按平台 `;` / `:`，所以 Homebrew、pnpm 等用户
+    路径仍在）；
+  - `LANG` 沿用 Desktop 的取值（缺失时 `en_US.UTF-8`）；`TERM` 固定。
   面板上会展示实际下发的 env key 列表与实际 PATH 头三段；
 - `cwd` 为 web profile 目录，**必须已存在**：缺失时 `start` 直接返回
   `profile-missing`，不会替你新建一个空 profile 把失败推迟到不可读的启动错误；
   stdout/stderr 追加到日志文件；
-- 只会 SIGTERM/SIGKILL「自己拉起的进程」或命令行确实匹配 `dsh web` 的外部监听进程。
+- 只会停「自己拉起的进程」或命令行确实匹配 `dsh web` 的外部监听进程：macOS / Linux
+  用 `SIGTERM` → `SIGKILL`，Windows 用 `taskkill /T` → `taskkill /T /F`（无窗口的控制台
+  进程不会被优雅关闭，所以 Windows 的默认 grace 只有 3 秒）；`stop` 结果里的
+  `killMethod` 会说明实际用了哪一种。
 
 ## 进程识别与接管（安全边界）
 
 `looksLikeDshWeb()` 按 **argv** 判断，不是「同时出现 dsh 和 web」的宽松匹配：
 
-- 某个 token 的 basename 必须是 `dsh` / `dsh.js` / `dsh.cjs` / `dsh.mjs`；
+- 某个 token 的 basename 必须是 `dsh` / `dsh.js` / `dsh.cjs` / `dsh.mjs`，或 Windows 的
+  npm shim（`dsh.cmd` / `dsh.ps1` / `dsh.exe` / `dsh.bat`）；**或者**是
+  `bin.js` / `bin.cjs` / `bin.mjs` —— 后者必须位于 `…/node_modules/@deepseek-ai/dsh/`
+  或 `…/@deepseek-ai/dsh/lib/` 下，因为 Windows 上 npm 安装的启动行是
+  `node …\@deepseek-ai\dsh\lib\bin.js web --no-open`，命令行里没有 `dsh` 这个词；
 - 它之后第一个非 flag 参数必须是 `web`。
 
-于是 `dsh web --no-open`、`node …/bin/dsh web`、`node …/dsh.js --verbose web`
-通过；而 `dsh-desktop … web`、`dsh-web-manager … web`、`dsh serve --name web`
-以及 Desktop 自身进程都不会被误杀。**宁可拒绝接管（false negative），也不误杀**
+于是 `dsh web --no-open`、`node …/bin/dsh web`、`node …/dsh.js --verbose web`、
+`node …\@deepseek-ai\dsh\lib\bin.js web`、`dsh.cmd web` 通过；而
+`dsh-desktop … web`、`dsh-web-manager … web`、`node …\dsh-web-launcher\index.js web`、
+任意目录下的 `bin.js`、`dsh serve --name web` 以及 Desktop 自身进程都不会被误杀。
+**宁可拒绝接管（false negative），也不误杀**
 ——外部进程接管被拒只是少一个便利，误杀是事故。
 
 自己拉起的进程另有两重身份证据，因此不受上面这条限制：
@@ -102,34 +123,80 @@ spawn 出的 web 进程：
 
 ## 降级与失败路径
 
-- **`ps` 不可用**（缺失 / 被沙箱拒绝 / 超时）：`status` 不再整个 500，而是把 pid
-  记录当作自有进程，返回 `degraded: ['process-inspection']`，面板显示黄色提示条；
-  此时接管外部进程一律拒绝（fail closed），启动/停止自有进程仍可用。
+- **进程/端口探测不可用**（缺失 / 被沙箱拒绝 / 超时）：macOS 和 Linux 上是 `ps` 与
+  `lsof`（回退 `ss`、`netstat`），Windows 上是 PowerShell 的 `Win32_Process` 查询与
+  `netstat -ano`（回退 `Get-NetTCPConnection`）。缺哪个能力就只降级哪个：
+  `degraded: ['process-inspection']` / `['port-inspection']`，`status` 不会整个 500，
+  面板显示黄色提示条；此时接管外部进程一律拒绝（fail closed），启动/停止自有进程仍可用。
 - **快速失败**：profile 缺失 → `profile-missing`；命令不存在或被拒 →
   `spawn-failed`（`error` 事件一到就返回，不再空等 90s 就绪窗口，并清掉无效 pid 记录）。
 - **pid 文件写不进去**：只降级为「无法标记 managed」，不影响已经起来的服务。
 
-## 配置（cordis.patch.yml 的 `config` 字段，全部可选）
+## 配置：平台默认值 + 安装覆盖
+
+三层，优先级从高到低：**插件 `config`（`cordis.patch.yml`）> `DSH_WEB_MANAGER_*` 环境变量 >
+平台默认值**。某层给出一个值，它就是最终值——包括 `''`（例如 `pathPrefix: ''` 表示不加前缀）
+和 `false`；只有类型不对时才会落到下一层。`status.config.sources` 逐字段回报谁赢了
+（`config` / `env` / `platform`），面板「启动命令」那一行后面也会标注来源。
+
+### 平台默认值
+
+|  | macOS | Linux | Windows |
+|---|---|---|---|
+| 启动命令 | 探测 `/opt/homebrew/bin/node` + `/opt/homebrew/bin/dsh`，再回退 `/usr/local/bin`、`process.execPath` | 探测 `/usr/local/bin`、`/usr/bin`，再回退 `process.execPath` | `%ProgramFiles%\nodejs\node.exe` + `%APPDATA%\npm\node_modules\@deepseek-ai\dsh\lib\bin.js` |
+| `pathPrefix` | 命令里 node 所在的目录（homebrew → `/opt/homebrew/bin`） | `/usr/local/bin` | node 所在目录（通常 `C:\Program Files\nodejs`） |
+| 都没探测到时 | `dsh web --no-open`（走 PATH） | 同左 | 同左 |
+| `shell` | `/bin/zsh` | `/bin/bash` | 不下发（用 `ComSpec`） |
+| PATH 分隔符 | `:` | `:` | `;` |
+| 优雅停止窗口 `graceMs` | 12000 | 12000 | 3000 |
+| 停止手段 | `SIGTERM` → `SIGKILL` | 同左 | `taskkill /T` → `taskkill /T /F` |
+| 进程命令行 | `ps -p <pid> -o command=` | 同左 | PowerShell `Get-CimInstance Win32_Process`（缓存 15s） |
+| 端口监听者 | `lsof` → `ss` → `netstat` | 同左 | `netstat -ano` → `Get-NetTCPConnection` |
+| `entryFile` 权限 | `chmod 0600` | 同左 | `icacls /inheritance:r /grant:r <user>:F`（尽力而为） |
+
+两个容易踩的点：Electron 里 `process.execPath` 是 Desktop 二进制而不是 node，所以 Electron
+运行时不会拿它拼启动命令；Windows 的 npm shim（`dsh.cmd`）不能直接 spawn，所以默认命令显式
+写成 `node …\@deepseek-ai\dsh\lib\bin.js` 形式。
+
+### 插件 `config`（`cordis.patch.yml` 的 `config` 字段，全部可选）
 
 ```yaml
-- insert:
-    - id: dsh-web-manager
-      name: '@mars.liu/dsh-web-launcher'
-      config:
-        name: dsh web                     # 面板/结果里显示的名字
-        host: 127.0.0.1                   # 探测与监听判定的地址
-        port: 3080
-        dshHome: ~/.dsh
-        profileDir: ~/.dsh/profiles/web   # 必须已存在
-        logFile: ~/.dsh/logs/dsh-web-3080.log
-        pidFile: ~/.dsh/run/dsh-web-manager-3080.pid
-        entryFile: ~/.dsh/run/dsh-web-manager-3080.entry.json  # 记住最近验证过的入口地址
-        command: [/opt/homebrew/bin/node, /opt/homebrew/bin/dsh, web, --no-open]
-        pathPrefix: /opt/homebrew/bin
-        extraEnv: {}            # 需要额外注入的环境变量（字符串值）
-        allowForeignTakeover: true
-        readyTimeoutMs: 90000
+- id: dsh-web-manager
+  config:
+    name: dsh web                     # 面板/结果里显示的名字
+    host: 127.0.0.1                   # 探测与监听判定的地址
+    port: 3080
+    dshHome: ~/.dsh                   # 默认取宿主自己的 DSH_HOME，再回退 ~/.dsh
+    profileDir: ~/.dsh/profiles/web   # 必须已存在
+    logFile: ~/.dsh/logs/dsh-web-3080.log
+    pidFile: ~/.dsh/run/dsh-web-manager-3080.pid
+    entryFile: ~/.dsh/run/dsh-web-manager-3080.entry.json  # 记住最近验证过的入口地址
+    command: ['C:\Program Files\nodejs\node.exe', 'C:\Users\me\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh\lib\bin.js', web, --no-open]
+    pathPrefix: ''                    # '' 是有效覆盖：不加前缀
+    shell: /bin/zsh                   # 仅 POSIX 生效
+    extraEnv: {}                      # 额外注入的环境变量（字符串值），与 env 层按 key 合并
+    allowForeignTakeover: true
+    readyTimeoutMs: 90000
+    graceMs: 3000                     # 优雅停止窗口，超时后强杀
 ```
+
+只改「用哪个 node / 哪个 dsh」时写 `command` + `pathPrefix` 就够，其余默认值跟着命令推导；
+只想挪端口或路径时只写那一项。
+
+### 环境变量（给不便改 YAML 的安装方式）
+
+| 变量 | 作用 |
+|---|---|
+| `DSH_WEB_MANAGER_COMMAND` | JSON 数组，如 `["C:\\Program Files\\nodejs\\node.exe","…\\@deepseek-ai\\dsh\\lib\\bin.js","web"]` |
+| `DSH_WEB_MANAGER_PORT` / `DSH_WEB_MANAGER_HOST` / `DSH_WEB_MANAGER_NAME` | 端口、地址、显示名 |
+| `DSH_WEB_MANAGER_DSH_HOME` / `DSH_WEB_MANAGER_PROFILE_DIR` / `DSH_WEB_MANAGER_LOG_FILE` / `DSH_WEB_MANAGER_PID_FILE` / `DSH_WEB_MANAGER_ENTRY_FILE` | 路径字段 |
+| `DSH_WEB_MANAGER_PATH_PREFIX` / `DSH_WEB_MANAGER_SHELL` | PATH 前缀与 shell |
+| `DSH_WEB_MANAGER_GRACE_MS` / `DSH_WEB_MANAGER_READY_TIMEOUT_MS` | 时间窗口 |
+| `DSH_WEB_MANAGER_ALLOW_FOREIGN_TAKEOVER` | `0`/`false`/`no`/`off` 关闭接管 |
+| `DSH_WEB_MANAGER_EXTRA_ENV` | JSON 对象 |
+
+环境变量里的空值按「未设置」处理（只有配置里的 `''` 才是有效的空覆盖）；JSON 解析失败会记一行
+日志后忽略该变量。
 
 ## 面板文案
 
@@ -154,43 +221,57 @@ POST 还要求来源受信：
 - `dsh web` 每次启动的 `?token=` 会变化。状态与工具结果返回的是**经当前服务验证
   通过**的那一条；服务停止后仍保留最近一次地址（`readyUrlLive: false`），方便对照与
   重新启动，但旧 token 本身已失效。
-- CLI 通过 npm 升级会覆盖 `/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/...` 下的文件；
-  本插件只负责拉起/停止，不修改 DSH 自身文件。
+- CLI 通过 npm 升级会覆盖安装目录里的 `@deepseek-ai/dsh/...`（macOS 常见于
+  `/opt/homebrew/lib/node_modules/`，Windows 是
+  `%APPDATA%\npm\node_modules\@deepseek-ai\dsh\`）；本插件只负责拉起/停止，不修改
+  DSH 自身文件。
 
 ## 开发工作流
 
-本目录（`~/jobs/dsh-web-launcher`）是插件的**开发副本**，安装时由它生成 Desktop 的插件包。
+本目录（`~/jobs/dsh-web-launcher`）是插件的**开发副本**。
 
-DSH Desktop 的插件安装是**不可变 generation 快照**：安装时把目录内容复制进
-`profiles/.generations/live/<id>`，运行时从快照加载，不会跟随本目录的变化。
-（官方启动投影还会校验包根必须是真实目录，因此不支持软链到源目录。）
+安装方式有两种，行为不同：
+
+- **插件市场/`install_bundle` 安装**：生成**不可变 generation 快照**，把目录内容复制进
+  `profiles/.generations/live/<id>`，运行时从快照加载，不跟随本目录的变化——改完必须递增
+  `version` 再重装；
+- **`pnpm link` 安装**（本机 Windows 用的就是这种：`package.json` 里
+  `"@mars.liu/dsh-web-launcher": "link:C:/…/jobs/dsh-web-launcher"`，`node_modules` 下是
+  junction）：运行时直接读本目录，改完**只需重启 Desktop Host**，不用重装。
 
 改完代码后的循环：
 
 ```bash
 node scripts/verify.mjs            # 1. 离线自检（不用重启）
-# 2. 把 package.json 的 version 递增（例如 1.1.1）
-# 3. 重新安装：DSH 设置 → Plugins → 从 /Users/mars/jobs/dsh-web-launcher 安装
-#    或让 Desktop 里的 agent 用 plugin_manager install_bundle 装
-# 4. 重启 Harness：菜单「重启」（Ctrl+Shift+R）或退出重开，加载新 generation
+# 2. 快照安装时还要递增 package.json 的 version 并重装；link 安装跳过这步
+# 3. 重启 Harness：菜单「重启」（Ctrl+Shift+R）或退出重开，加载新代码
 ```
 
 `scripts/verify.mjs` 覆盖：工具/路由注册、请求栅栏的 8 种来源、`looksLikeDshWeb`
-的接受/拒绝矩阵、入口地址的解析/验证/记忆（假服务：日志超长、日志轮转、token 更换、
-停止后保留）、快速失败（缺 profile、缺二进制）、启动失败 → 红色状态、停止清除失败、
-i18n 键一致性，以及针对真实端口的只读状态/日志。它**不**动线上进程。
+的接受/拒绝矩阵（含 macOS、Linux、Windows 的真实启动行）、入口地址的解析/验证/记忆
+（假服务：日志超长、日志轮转、token 更换、停止后保留）、平台默认值与三层配置覆盖
+（config > env > platform，含 `''` 覆盖与环境变量层）、隔离环境的平台差异、
+`ps`/`lsof`/`ss`/`netstat` 输出解析、快速失败（缺 profile、缺二进制）、启动失败 →
+红色状态、停止清除失败、i18n 键一致性，以及针对真实端口的只读状态/日志。它**不**动线上进程。
 
 为什么必须重启：宿主按 URL 缓存已加载的 ESM 模块，替换安装只会切换下一代的文件，
 不会热替换正在运行的 Host 半；所以在重启之前，工具与面板跑的都是**上一代**代码。
 
 ## 已知限制
 
-- **首次安装或升级本插件后，需要重启一次 DSH Desktop**：宿主进程会缓存已加载的
-  插件模块 generation，替换安装不会热替换已运行的 Host 半，重启后才加载新代码
-  （面板路由与侧边栏图标随之生效）。
+- **安装或升级本插件后，需要重启一次 DSH Desktop**：宿主进程会缓存已加载的插件模块，
+  替换安装不会热替换已运行的 Host 半，重启后才加载新代码（面板路由与侧边栏图标随之生效）。
 - 面板 API 只对回环 + 同源请求开放，因此经反向代理/远程域名访问 Desktop 时面板
   按钮不可用（工具不受影响）。
 - 若 `entryFile` 所在目录不可写，面板仍会从日志实时解析并显示地址，只是无法跨日志
   轮转/Desktop 重启保留；外部进程若把 URL 打到别的日志，面板只能显示「暂无访问地址」。
 - 外部进程接管要求 `dsh` 后的第一个非 flag 参数就是 `web`；带值的全局 flag 会被
   拒绝（见「进程识别与接管」）。
+- Windows 没有真正的优雅停止：`taskkill /T` 对无窗口的控制台进程一般无效，所以默认
+  3 秒后就 `/F` 强杀，`dsh web` 不会走 shutdown 钩子。需要它优雅退出时，请用 Ctrl+C
+  手动停，或把 `graceMs` 调大并先自己发关闭信号。
+- Windows 的进程命令行靠 PowerShell 的 WMI/CIM 查询（无 `ps`、`wmic` 已被移除），
+  首次调用有几百毫秒开销——已做 15 秒缓存；若 PowerShell 被策略禁用，`status` 会显示
+  `degraded: ['process-inspection']` 并拒绝接管外部进程。
+- `entryFile` 在 Windows 上靠 `icacls` 收紧 ACL，失败只记日志不报错；若目录 ACL 不可改，
+  token 仍以默认权限落盘，请自行确保 `~/.dsh/run` 只有本用户可读。

@@ -4,13 +4,20 @@
  * Manages the standalone CLI `dsh web` server (the one that serves the user's
  * own web GUI, e.g. http://127.0.0.1:3080 from ~/.dsh/profiles/web) as a
  * detached, isolated process:
- *   - spawned in its own session (setsid) so it survives this Desktop app
- *     quitting and the plugin reloading;
- *   - given a MINIMAL environment (HOME, PATH, DSH_HOME, LANG, SHELL, TERM) —
- *     never a copy of the Desktop harness environment, so none of DSH_PROFILE,
- *     DSH_SESSION_ID, DSH_WEB_URL, NODE_COMPILE_CACHE or the Desktop bin dir
- *     can leak into the web process;
+ *   - spawned in its own session (setsid on POSIX, a new process group with a
+ *     hidden console on Windows) so it survives this Desktop app quitting and
+ *     the plugin reloading;
+ *   - given a MINIMAL environment built from scratch — never a copy of the
+ *     Desktop harness environment, so none of DSH_PROFILE, DSH_SESSION_ID,
+ *     DSH_WEB_URL, NODE_COMPILE_CACHE or the Desktop bin dir can leak into the
+ *     web process. POSIX children get HOME/SHELL/TERM; Windows children get
+ *     USERPROFILE/SystemRoot/ComSpec/PATHEXT/TEMP and their `;` PATH;
  *   - stdout/stderr appended to the configured log file.
+ *
+ * Every platform default (boot command, PATH prefix, shell, graceful stop
+ * window, pid/port inspection tools) is a *fallback*: the installation's own
+ * config and DSH_WEB_MANAGER_* environment variables override it, and
+ * `status.config.sources` reports which layer won.
  *
  * Surfaces:
  *   - one agent tool `dsh_web` (status | start | stop | restart | logs);
@@ -93,36 +100,192 @@ async function processAlive(pid) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// process + port inspection (platform dispatch)
+// ---------------------------------------------------------------------------
+
+/** PATH delimiter of a platform, independent of the one this Host runs on. */
+export function delimiterOf(platform = process.platform) {
+  return platform === 'win32' ? ';' : ':';
+}
+
+function systemRoot(env = process.env) {
+  return env.SystemRoot || env.WINDIR || 'C:\\Windows';
+}
+
 /**
- * Best-effort `ps -p <pid> -o command=`.
- * `known: false` means ps itself could not run, so the command line is unknown
- * rather than empty — callers degrade instead of concluding "not ours".
+ * Resolve a system helper once. Windows tools are looked up under %SystemRoot%
+ * first (a Desktop app can launch with a trimmed PATH), POSIX tools at their
+ * usual absolute paths, and the bare name last (execFile then uses PATH).
  */
+const binaryCache = new Map();
+
+function systemBinary(name, extraCandidates = []) {
+  const key = `${process.platform}:${name}:${extraCandidates.join('|')}`;
+  const cached = binaryCache.get(key);
+  if (cached) return cached;
+  let chosen = name;
+  for (const candidate of [...extraCandidates, name]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        chosen = candidate;
+        break;
+      }
+    } catch { /* unreadable candidate: keep looking */ }
+  }
+  binaryCache.set(key, chosen);
+  return chosen;
+}
+
+/** First non-empty line of a `ps -p <pid> -o command=` shaped output. */
+export function commandFromPs(stdout) {
+  return String(stdout ?? '').split('\n').map((line) => line.trim()).find(Boolean) ?? '';
+}
+
+/** The command line out of a PowerShell `Win32_Process.CommandLine` query. */
+export function commandFromPowerShell(stdout) {
+  return commandFromPs(stdout);
+}
+
+/** Basename of an argv token, for both `\` and `/` paths. */
+function pathBase(token) {
+  return String(token ?? '').replace(/\\/g, '/').split('/').pop() ?? '';
+}
+
+/** `lsof … -t`: one pid per line. */
+export function listenerPidFromLsof(stdout) {
+  for (const line of String(stdout ?? '').split('\n')) {
+    const pid = Number.parseInt(line.trim(), 10);
+    if (Number.isInteger(pid) && pid > 1) return pid;
+  }
+  return null;
+}
+
+/** Windows `netstat -ano`: `TCP  127.0.0.1:3080  0.0.0.0:0  LISTENING  42704`. */
+export function listenerPidFromNetstat(stdout, port) {
+  const want = Number(port);
+  for (const line of String(stdout ?? '').split('\n')) {
+    const match = /^\s*(?:TCP|TCPv6)\s+(\S+)\s+(\S+)\s+LISTENING\s+(\d+)\s*$/i.exec(line);
+    if (!match) continue;
+    const local = match[1];
+    if (Number(local.slice(local.lastIndexOf(':') + 1)) !== want) continue;
+    const pid = Number.parseInt(match[3], 10);
+    if (Number.isInteger(pid) && pid > 1) return pid;
+  }
+  return null;
+}
+
+/** Linux `netstat -tlnp`: `tcp 0 0 127.0.0.1:3080 0.0.0.0:* LISTEN 42704/node`. */
+export function listenerPidFromLinuxNetstat(stdout, port) {
+  const want = Number(port);
+  for (const line of String(stdout ?? '').split('\n')) {
+    if (!/LISTEN/i.test(line)) continue;
+    const tokens = line.trim().split(/\s+/);
+    const local = tokens.find((token) => /:\d+$/.test(token));
+    if (!local) continue;
+    if (Number(local.slice(local.lastIndexOf(':') + 1)) !== want) continue;
+    const match = /^(\d+)\//.exec(tokens[tokens.length - 1] ?? '');
+    if (match) return Number.parseInt(match[1], 10);
+  }
+  return null;
+}
+
+/** `ss -tlnp`: `LISTEN … 127.0.0.1:3080 … users:(("node",pid=42704,fd=20))`. */
+export function listenerPidFromSs(stdout, port) {
+  const want = Number(port);
+  for (const line of String(stdout ?? '').split('\n')) {
+    if (!/LISTEN/i.test(line)) continue;
+    const local = line.trim().split(/\s+/).find((token) => /:\d+$/.test(token));
+    if (!local) continue;
+    if (Number(local.slice(local.lastIndexOf(':') + 1)) !== want) continue;
+    const match = /pid=(\d+)/.exec(line);
+    if (match) return Number.parseInt(match[1], 10);
+  }
+  return null;
+}
+
+/** A pid printed by a PowerShell query, one per line. */
+function firstPidFromLines(stdout) {
+  for (const line of String(stdout ?? '').split('\n')) {
+    const pid = Number.parseInt(line.trim(), 10);
+    if (Number.isInteger(pid) && pid > 1) return pid;
+  }
+  return null;
+}
+
+/**
+ * Command line of one pid. `known: false` means the inspection tool itself
+ * could not run, so the command line is unknown rather than empty — callers
+ * degrade instead of concluding "not ours".
+ *
+ * Per platform: `ps` on POSIX; Windows has no `ps` and current Windows ships no
+ * `wmic`, so a Win32_Process query through PowerShell. Results are cached
+ * briefly: the panel polls, and a cold PowerShell start costs several hundred
+ * milliseconds.
+ */
+const COMMAND_TTL_MS = 15_000;
+const commandCache = new Map();
+
 async function commandOfPid(pid) {
-  const { err, stdout } = await sh('/bin/ps', ['-p', String(pid), '-o', 'command=']);
-  const line = stdout.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
-  return { command: line, known: !execUnavailable(err) };
+  const cached = commandCache.get(pid);
+  if (cached && Date.now() - cached.at < COMMAND_TTL_MS) return cached.value;
+  let value;
+  if (process.platform === 'win32') {
+    const powershell = systemBinary('powershell.exe', [
+      path.join(systemRoot(), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ]);
+    // Single quotes inside the script keep the argument free of embedded `"`,
+    // which CreateProcess quoting would otherwise mangle.
+    const script = `(Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${Number(pid)}').CommandLine`;
+    const { err, stdout } = await sh(
+      powershell,
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      15_000,
+    );
+    value = { command: commandFromPowerShell(stdout), known: !execUnavailable(err) };
+  } else {
+    const ps = systemBinary('ps', ['/bin/ps', '/usr/bin/ps']);
+    const { err, stdout } = await sh(ps, ['-p', String(pid), '-o', 'command=']);
+    value = { command: commandFromPs(stdout), known: !execUnavailable(err) };
+  }
+  if (value.known) commandCache.set(pid, { at: Date.now(), value });
+  else commandCache.delete(pid);
+  return value;
 }
 
 /** argv[0] basenames that really are the `dsh` CLI entry (never dsh-desktop / dsh-*). */
-const DSH_ENTRY = /^dsh(?:\.(?:c|m)?js)?$/i;
+const DSH_ENTRY = /^dsh(?:\.(?:c|m)?js|\.(?:cmd|ps1|bat|exe))?$/i;
+/** npm/Windows installs run the package entry directly: `node …\dsh\lib\bin.js web`. */
+const DSH_PACKAGE_ENTRY = /^bin\.(?:c|m)?js$/i;
+
+function tokenIsDshEntry(token) {
+  const base = pathBase(token);
+  if (DSH_ENTRY.test(base)) return true;
+  if (!DSH_PACKAGE_ENTRY.test(base)) return false;
+  const normalized = String(token).replace(/\\/g, '/').toLowerCase();
+  return normalized.includes('/node_modules/@deepseek-ai/dsh/')
+    || normalized.includes('@deepseek-ai/dsh/lib/');
+}
 
 /**
  * Only a process whose argv really is a `dsh web` boot is ever signalled.
  *
  * Matches on the parsed argv rather than on a loose word pair: the entry token
- * must be `dsh` (or `dsh.js`/`dsh.cjs`/`dsh.mjs`), and its first non-flag
- * argument must be `web`. That still accepts the real boot lines
- * (`node …/bin/dsh web --no-open`, `node …/dsh.js --flag web`) while rejecting
- * neighbours such as `dsh-desktop … web` or `dsh-web-manager … web`. Failing
- * closed is deliberate: a false negative only refuses a takeover, a false
- * positive kills an unrelated process.
+ * must be `dsh` (or one of its script/shim names — `dsh.js`, `dsh.cmd`,
+ * `dsh.ps1`, `dsh.exe`, …), and its first non-flag argument must be `web`.
+ * A package entry is accepted only inside `@deepseek-ai/dsh`: that covers the
+ * Windows install line `node …\@deepseek-ai\dsh\lib\bin.js web --no-open`
+ * without accepting an unrelated `bin.js`. Neighbours such as
+ * `dsh-desktop … web`, `dsh-web-manager … web` or this plugin's own
+ * `…\dsh-web-launcher\index.js web` are rejected. Failing closed is
+ * deliberate: a false negative only refuses a takeover, a false positive kills
+ * an unrelated process.
  */
 function looksLikeDshWeb(cmd) {
   if (typeof cmd !== 'string' || cmd === '') return false;
   const argv = cmd.trim().split(/\s+/).map((token) => token.replace(/^["']+|["']+$/g, ''));
   for (let i = 0; i < argv.length - 1; i++) {
-    if (!DSH_ENTRY.test(path.basename(argv[i]))) continue;
+    if (!tokenIsDshEntry(argv[i])) continue;
     for (let j = i + 1; j < argv.length; j++) {
       if (argv[j].startsWith('-')) continue; // global flags before the subcommand
       if (argv[j] === 'web') return true;
@@ -132,20 +295,43 @@ function looksLikeDshWeb(cmd) {
   return false;
 }
 
-async function lsofBinary() {
-  for (const candidate of ['/usr/sbin/lsof', 'lsof']) {
-    const probe = await sh(candidate, ['-v'], 5_000);
-    if (!probe.err || probe.err.code !== 'ENOENT') return candidate;
-  }
-  return null;
-}
-
+/**
+ * Pid listening on `port`, per platform: `lsof`, then `ss`, then `netstat` on
+ * POSIX; `netstat -ano`, then a PowerShell Get-NetTCPConnection query on
+ * Windows. `known: false` means no inspection tool could run at all, so "no
+ * listener" must not be concluded from a null pid.
+ */
 async function listenerPidOf(port) {
-  const bin = await lsofBinary();
-  if (!bin) return null;
-  const { stdout } = await sh(bin, ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t']);
-  const pid = Number.parseInt(stdout.trim().split('\n')[0], 10);
-  return Number.isInteger(pid) ? pid : null;
+  if (process.platform === 'win32') {
+    const netstat = systemBinary('netstat.exe', [path.join(systemRoot(), 'System32', 'netstat.exe')]);
+    const netstatOut = await sh(netstat, ['-ano', '-p', 'tcp'], 15_000);
+    if (!execUnavailable(netstatOut.err)) {
+      return { pid: listenerPidFromNetstat(netstatOut.stdout, port), known: true };
+    }
+    const powershell = systemBinary('powershell.exe', [
+      path.join(systemRoot(), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ]);
+    const script = `(Get-NetTCPConnection -LocalPort ${Number(port)} -State Listen -ErrorAction SilentlyContinue).OwningProcess`;
+    const { err, stdout } = await sh(
+      powershell,
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+      15_000,
+    );
+    if (!execUnavailable(err)) return { pid: firstPidFromLines(stdout), known: true };
+    return { pid: null, known: false };
+  }
+  const lsof = systemBinary('lsof', ['/usr/sbin/lsof', '/usr/bin/lsof', '/sbin/lsof']);
+  const lsofOut = await sh(lsof, ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], 10_000);
+  if (!execUnavailable(lsofOut.err)) return { pid: listenerPidFromLsof(lsofOut.stdout), known: true };
+  const ss = systemBinary('ss', ['/usr/sbin/ss', '/sbin/ss', '/usr/bin/ss']);
+  const ssOut = await sh(ss, ['-tlnp'], 10_000);
+  if (!execUnavailable(ssOut.err)) return { pid: listenerPidFromSs(ssOut.stdout, port), known: true };
+  const netstat = systemBinary('netstat', ['/usr/bin/netstat', '/bin/netstat', '/usr/sbin/netstat', '/sbin/netstat']);
+  const netstatOut = await sh(netstat, ['-tlnp'], 10_000);
+  if (!execUnavailable(netstatOut.err)) {
+    return { pid: listenerPidFromLinuxNetstat(netstatOut.stdout, port), known: true };
+  }
+  return { pid: null, known: false };
 }
 
 function portProbe(cfg, timeoutMs = 1500) {
@@ -184,58 +370,324 @@ function httpProbe(cfg, timeoutMs = 2500) {
 }
 
 // ---------------------------------------------------------------------------
-// configuration
+// configuration: platform defaults + installation overrides
 // ---------------------------------------------------------------------------
 
-export function defaultConfig(user = {}) {
-  const dshHome = expandHome(typeof user.dshHome === 'string' && user.dshHome ? user.dshHome : '~/.dsh');
-  const port = clampInt(user.port, 1, 65_535, 3080);
-  const command = Array.isArray(user.command)
-    && user.command.length > 0
-    && user.command.every((part) => typeof part === 'string')
-    ? user.command
-    : ['/opt/homebrew/bin/node', '/opt/homebrew/bin/dsh', 'web', '--no-open'];
+/**
+ * Per-platform fallbacks. Every value here is a *default*: an installation
+ * overrides it either from the plugin config (its loader patch layer, i.e.
+ * `cordis.patch.yml` → `config`) or from `DSH_WEB_MANAGER_*` environment
+ * variables. Nothing below is authoritative — `defaultConfig` layers the three
+ * sources and records which one won in `sources`.
+ */
+const PLATFORM_DEFAULTS = {
+  darwin: {
+    nodeCandidates: ['/opt/homebrew/bin/node', '/usr/local/bin/node'],
+    dshCandidates: [
+      '/opt/homebrew/bin/dsh',
+      '/usr/local/bin/dsh',
+      '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+      '/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+    ],
+    pathPrefix: '/opt/homebrew/bin',
+    shell: '/bin/zsh',
+    graceMs: 12_000,
+  },
+  linux: {
+    nodeCandidates: ['/usr/local/bin/node', '/usr/bin/node'],
+    dshCandidates: [
+      '/usr/local/bin/dsh',
+      '/usr/bin/dsh',
+      '/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+      '/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+    ],
+    pathPrefix: '/usr/local/bin',
+    shell: '/bin/bash',
+    graceMs: 12_000,
+  },
+  win32: {
+    // Filled from the environment: there is no fixed install prefix.
+    nodeCandidates: [],
+    dshCandidates: [],
+    pathPrefix: '',
+    // Windows has no `$SHELL`; the child gets %ComSpec% instead.
+    shell: null,
+    // A console process has no window to close gracefully, so a long grace
+    // window only delays the inevitable taskkill /F.
+    graceMs: 3_000,
+  },
+};
+
+/** FreeBSD/OpenBSD and friends keep the POSIX shape. */
+function platformSpec(platform) {
+  return PLATFORM_DEFAULTS[platform] ?? PLATFORM_DEFAULTS.linux;
+}
+
+function windowsNodeCandidates(env) {
+  const programFiles = env.ProgramFiles || env.ProgramW6432 || 'C:\\Program Files';
+  const home = env.USERPROFILE || os.homedir();
+  return [
+    path.join(programFiles, 'nodejs', 'node.exe'),
+    path.join(home, 'scoop', 'apps', 'nodejs', 'current', 'node.exe'),
+    path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'nodejs', 'node.exe'),
+  ];
+}
+
+function windowsDshCandidates(env) {
+  const home = env.USERPROFILE || os.homedir();
+  const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const programFiles = env.ProgramFiles || env.ProgramW6432 || 'C:\\Program Files';
+  const programData = env.ProgramData || 'C:\\ProgramData';
+  const entry = (...prefix) => path.join(...prefix, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+  return [
+    entry(appData, 'npm'),
+    entry(localAppData, 'npm'),
+    entry(programFiles, 'nodejs'),
+    entry(programData, 'npm'),
+    entry(home, 'scoop', 'persist', 'nodejs', 'npm'),
+  ];
+}
+
+/**
+ * The boot command for this platform, discovered instead of hardcoded:
+ * the `dsh` CLI where the platform installs it (`dsh` on POSIX, the package
+ * entry `…\@deepseek-ai\dsh\lib\bin.js` on Windows) plus the Node binary that
+ * should run it. `internals` exists for tests (platform/env/exists/execPath).
+ */
+export function resolveCommand(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const exists = options.exists ?? ((candidate) => {
+    try { return fs.existsSync(candidate); } catch { return false; }
+  });
+  const spec = platformSpec(platform);
+  // Under Electron `process.execPath` is the Desktop binary, never node.
+  const electron = options.electron ?? Boolean(process.versions?.electron);
+  const execPath = options.execPath ?? process.execPath;
+  const windows = platform === 'win32';
+  const nodeCandidates = windows ? windowsNodeCandidates(env) : spec.nodeCandidates;
+  const nodes = electron ? nodeCandidates : [...nodeCandidates, execPath];
+  const node = nodes.find((candidate) => candidate && exists(candidate)) ?? null;
+  const dshScript = (windows ? windowsDshCandidates(env) : spec.dshCandidates).find((candidate) => exists(candidate)) ?? null;
+  if (dshScript && node) return [node, dshScript, 'web', '--no-open'];
+  if (dshScript && !windows) return [dshScript, 'web', '--no-open'];
+  // Last resort: whatever `dsh` the child's PATH resolves.
+  return ['dsh', 'web', '--no-open'];
+}
+
+const ENV_PREFIX = 'DSH_WEB_MANAGER_';
+
+/** `DSH_WEB_MANAGER_*` overrides. Empty values count as unset. */
+function readEnvOverrides(env) {
+  const overrides = {};
+  const read = (name) => {
+    const raw = env[`${ENV_PREFIX}${name}`];
+    return typeof raw === 'string' && raw !== '' ? raw : undefined;
+  };
+  const json = (name) => {
+    const raw = read(name);
+    if (raw === undefined) return undefined;
+    try {
+      return JSON.parse(raw);
+    } catch (err) {
+      console.error(`[dsh-web-manager] ignoring ${ENV_PREFIX}${name}: ${err?.message ?? err}`);
+      return undefined;
+    }
+  };
+  const strings = {
+    name: 'NAME',
+    host: 'HOST',
+    dshHome: 'DSH_HOME',
+    profileDir: 'PROFILE_DIR',
+    logFile: 'LOG_FILE',
+    pidFile: 'PID_FILE',
+    entryFile: 'ENTRY_FILE',
+    pathPrefix: 'PATH_PREFIX',
+    shell: 'SHELL',
+  };
+  for (const [key, envName] of Object.entries(strings)) {
+    const value = read(envName);
+    if (value !== undefined) overrides[key] = value;
+  }
+  const port = read('PORT');
+  if (port !== undefined) overrides.port = port;
+  const graceMs = read('GRACE_MS');
+  if (graceMs !== undefined) overrides.graceMs = graceMs;
+  const readyTimeoutMs = read('READY_TIMEOUT_MS');
+  if (readyTimeoutMs !== undefined) overrides.readyTimeoutMs = readyTimeoutMs;
+  const takeover = read('ALLOW_FOREIGN_TAKEOVER');
+  if (takeover !== undefined) overrides.allowForeignTakeover = !/^(?:0|false|no|off)$/i.test(takeover);
+  const command = json('COMMAND');
+  if (Array.isArray(command)) overrides.command = command;
+  const extraEnv = json('EXTRA_ENV');
+  if (extraEnv && typeof extraEnv === 'object' && !Array.isArray(extraEnv)) overrides.extraEnv = extraEnv;
+  return overrides;
+}
+
+/**
+ * Layered configuration: **plugin config > `DSH_WEB_MANAGER_*` env > platform
+ * default**. A provided value always wins, including `''` (which disables a
+ * PATH prefix) and `false`; only a wrong type falls through to the next layer.
+ *
+ * `sources` records the winning layer per key, so `status` can show why a
+ * command or path looks the way it does. `internals` exists for tests.
+ */
+export function defaultConfig(user = {}, internals = {}) {
+  const platform = internals.platform ?? process.platform;
+  const env = internals.env ?? process.env;
+  const spec = platformSpec(platform);
+  const overrides = readEnvOverrides(env);
+  const given = user && typeof user === 'object' && !Array.isArray(user) ? user : {};
+  const sources = {};
+
+  const text = (key, userValue, envValue, platformValue, { trim = false } = {}) => {
+    for (const [value, source] of [[userValue, 'config'], [envValue, 'env']]) {
+      if (typeof value !== 'string') continue;
+      sources[key] = source;
+      return trim ? value.trim() : value;
+    }
+    sources[key] = 'platform';
+    return platformValue;
+  };
+  const number = (key, userValue, envValue, min, max, platformValue) => {
+    for (const [value, source] of [[userValue, 'config'], [envValue, 'env']]) {
+      if (value === undefined || value === null || value === '') continue;
+      sources[key] = source;
+      return clampInt(value, min, max, platformValue);
+    }
+    sources[key] = 'platform';
+    return platformValue;
+  };
+
+  const name = text('name', given.name, overrides.name, 'dsh web', { trim: true }) || 'dsh web';
+  const port = number('port', given.port, overrides.port, 1, 65_535, 3080);
+  const host = text('host', given.host, overrides.host, '127.0.0.1', { trim: true }) || '127.0.0.1';
+  // The Host's own DSH_HOME is a hint, not a rule: it is the home the Desktop
+  // app is running under, which is normally the one the user wants.
+  const hostHome = typeof env.DSH_HOME === 'string' && env.DSH_HOME !== '' ? env.DSH_HOME : path.join(os.homedir(), '.dsh');
+  const dshHome = expandHome(text('dshHome', given.dshHome, overrides.dshHome, hostHome));
+  const profileDir = expandHome(text('profileDir', given.profileDir, overrides.profileDir, path.join(dshHome, 'profiles', 'web')));
+  const logFile = expandHome(text('logFile', given.logFile, overrides.logFile, path.join(dshHome, 'logs', `dsh-web-${port}.log`)));
+  const pidFile = expandHome(text('pidFile', given.pidFile, overrides.pidFile, path.join(dshHome, 'run', `dsh-web-manager-${port}.pid`)));
+  // Last proven `?token=` entry address, kept outside the pid file so it
+  // survives Stop, Desktop restarts and log growth. Never used for identity.
+  const entryFile = expandHome(text('entryFile', given.entryFile, overrides.entryFile, path.join(dshHome, 'run', `dsh-web-manager-${port}.entry.json`)));
+
+  const usableCommand = (value) => Array.isArray(value)
+    && value.length > 0
+    && value.every((part) => typeof part === 'string' && part !== '');
+  let command;
+  if (usableCommand(given.command)) {
+    command = given.command.slice();
+    sources.command = 'config';
+  } else if (usableCommand(overrides.command)) {
+    command = overrides.command.slice();
+    sources.command = 'env';
+  } else {
+    command = resolveCommand({ platform, env, exists: internals.exists, electron: internals.electron, execPath: internals.execPath });
+    sources.command = 'platform';
+  }
+
+  // The PATH prefix is where the booted Node binary lives, so a resolved boot
+  // command carries its own prefix; a relative command falls back to the
+  // platform's usual bin directory.
+  const head = typeof command[0] === 'string' && path.isAbsolute(command[0]) ? path.dirname(command[0]) : spec.pathPrefix;
+  const pathPrefix = text('pathPrefix', given.pathPrefix, overrides.pathPrefix, head);
+  const extraEnv = {
+    ...(overrides.extraEnv ?? {}),
+    ...(given.extraEnv && typeof given.extraEnv === 'object' && !Array.isArray(given.extraEnv) ? given.extraEnv : {}),
+  };
+
   return {
-    name: typeof user.name === 'string' && user.name ? user.name : 'dsh web',
+    name,
     port,
-    host: typeof user.host === 'string' && user.host ? user.host : '127.0.0.1',
+    host,
     dshHome,
-    profileDir: expandHome(typeof user.profileDir === 'string' && user.profileDir ? user.profileDir : `${dshHome}/profiles/web`),
-    logFile: expandHome(typeof user.logFile === 'string' && user.logFile ? user.logFile : `${dshHome}/logs/dsh-web-${port}.log`),
-    pidFile: expandHome(typeof user.pidFile === 'string' && user.pidFile ? user.pidFile : `${dshHome}/run/dsh-web-manager-${port}.pid`),
-    // Last proven `?token=` entry address, kept outside the pid file so it
-    // survives Stop, Desktop restarts and log growth. Never used for identity.
-    entryFile: expandHome(typeof user.entryFile === 'string' && user.entryFile ? user.entryFile : `${dshHome}/run/dsh-web-manager-${port}.entry.json`),
+    profileDir,
+    logFile,
+    pidFile,
+    entryFile,
     command,
-    pathPrefix: typeof user.pathPrefix === 'string' && user.pathPrefix ? user.pathPrefix : '/opt/homebrew/bin',
-    extraEnv: user.extraEnv && typeof user.extraEnv === 'object' && !Array.isArray(user.extraEnv) ? user.extraEnv : {},
-    allowForeignTakeover: user.allowForeignTakeover !== false,
-    readyTimeoutMs: clampInt(user.readyTimeoutMs, 5_000, 300_000, 90_000),
+    pathPrefix,
+    extraEnv,
+    allowForeignTakeover: typeof given.allowForeignTakeover === 'boolean'
+      ? given.allowForeignTakeover
+      : (typeof overrides.allowForeignTakeover === 'boolean' ? overrides.allowForeignTakeover : true),
+    readyTimeoutMs: number('readyTimeoutMs', given.readyTimeoutMs, overrides.readyTimeoutMs, 5_000, 300_000, 90_000),
+    graceMs: number('graceMs', given.graceMs, overrides.graceMs, 0, 120_000, spec.graceMs),
+    shell: text('shell', given.shell, overrides.shell, spec.shell),
+    platform,
+    pathDelimiter: delimiterOf(platform),
+    sources,
   };
 }
+
+/** Variables a Windows child needs to run Node and spawn its own tools. */
+const WINDOWS_ENV_KEYS = [
+  'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP',
+  'USERPROFILE', 'USERNAME', 'APPDATA', 'LOCALAPPDATA',
+  'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
+  'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+];
 
 /**
  * The isolated environment handed to the spawned web server. Built from
  * scratch — `process.env` is never spread — so nothing from the Desktop
  * harness (DSH_PROFILE, DSH_SESSION_ID, DSH_WEB_URL, DSH_SHELL, the
  * dsh-desktop bin dir on PATH, NODE_COMPILE_CACHE, ...) can leak in.
+ *
+ * Per platform: POSIX gets HOME/SHELL/TERM, Windows gets the userprofile and
+ * %ComSpec% family plus its `;` PATH delimiter. `internals` exists for tests.
  */
-function isolatedEnv(cfg) {
-  const desktopFreePath = String(process.env.PATH ?? '')
-    .split(':')
-    .filter((segment) => segment
-      && !/dsh[- ]?desktop/i.test(segment)
-      && !/desktop\.app/i.test(segment))
-    .join(':');
+export function buildIsolatedEnv(cfg, internals = {}) {
+  const platform = internals.platform ?? cfg.platform ?? process.platform;
+  const hostEnv = internals.env ?? process.env;
+  const delimiter = delimiterOf(platform);
+  const windows = platform === 'win32';
+  const seen = new Set();
+  const segments = String(hostEnv.PATH ?? hostEnv.Path ?? '')
+    .split(delimiter)
+    .map((segment) => segment.trim())
+    .filter((segment) => {
+      if (!segment) return false;
+      if (/dsh[- ]?desktop/i.test(segment)) return false;
+      if (/desktop\.app/i.test(segment)) return false;
+      const key = windows ? segment.toLowerCase() : segment;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  const prefix = typeof cfg.pathPrefix === 'string' ? cfg.pathPrefix.trim() : '';
+  if (prefix) {
+    const key = windows ? prefix.toLowerCase() : prefix;
+    if (!seen.has(key)) segments.unshift(prefix);
+  }
+  const home = windows
+    ? (hostEnv.USERPROFILE || os.homedir())
+    : os.homedir();
   const env = {
-    HOME: os.homedir(),
-    PATH: `${cfg.pathPrefix}:${desktopFreePath}`,
+    HOME: home,
+    PATH: segments.join(delimiter),
     DSH_HOME: cfg.dshHome,
-    LANG: process.env.LANG || 'en_US.UTF-8',
-    SHELL: '/bin/zsh',
+    LANG: hostEnv.LANG || 'en_US.UTF-8',
     TERM: 'xterm-256color',
   };
-  for (const [key, value] of Object.entries(cfg.extraEnv)) {
+  if (windows) {
+    for (const key of WINDOWS_ENV_KEYS) {
+      const value = hostEnv[key];
+      if (typeof value === 'string' && value !== '') env[key] = value;
+    }
+    if (!env.USERPROFILE) env.USERPROFILE = home;
+    if (!env.SystemRoot) env.SystemRoot = systemRoot(hostEnv);
+    if (!env.ComSpec) env.ComSpec = path.join(env.SystemRoot, 'System32', 'cmd.exe');
+    if (!env.PATHEXT) env.PATHEXT = '.COM;.EXE;.BAT;.CMD';
+    if (!env.TEMP) env.TEMP = os.tmpdir();
+    if (!env.TMP) env.TMP = env.TEMP;
+  } else if (typeof cfg.shell === 'string' && cfg.shell !== '') {
+    env.SHELL = cfg.shell;
+  }
+  for (const [key, value] of Object.entries(cfg.extraEnv ?? {})) {
     if (typeof value === 'string') env[key] = value;
   }
   return env;
@@ -434,6 +886,25 @@ async function readEntry(cfg) {
   }
 }
 
+/**
+ * Best-effort owner-only access for a file that carries a bearer token.
+ * POSIX uses the 0600 mode; Windows has no mode bits, so the inherited ACL is
+ * replaced with a single grant for the current user (a no-op if icacls is
+ * unavailable — the memo still works, it is just not locked down).
+ */
+async function restrictToOwner(file) {
+  try {
+    if (process.platform !== 'win32') {
+      await fsp.chmod(file, 0o600);
+      return;
+    }
+    const user = process.env.USERNAME;
+    if (!user) return;
+    const icacls = systemBinary('icacls.exe', [path.join(systemRoot(), 'System32', 'icacls.exe')]);
+    await sh(icacls, [file, '/inheritance:r', '/grant:r', `${user}:F`], 15_000);
+  } catch { /* permissions are a nicety here, never a failure */ }
+}
+
 async function writeEntry(cfg, { url, pid }) {
   try {
     await fsp.mkdir(path.dirname(cfg.entryFile), { recursive: true });
@@ -445,7 +916,7 @@ async function writeEntry(cfg, { url, pid }) {
     })}\n`;
     // The file carries a live bearer token; keep it owner-only.
     await fsp.writeFile(cfg.entryFile, body, { mode: 0o600 });
-    await fsp.chmod(cfg.entryFile, 0o600).catch(() => {});
+    await restrictToOwner(cfg.entryFile);
   } catch (err) {
     // Losing the memo only costs a log rescan next time; never fail status.
     console.error(`[dsh-web-manager] could not persist entry file ${cfg.entryFile}: ${err?.message ?? err}`);
@@ -602,16 +1073,22 @@ function applyRuntimeState(cfg, status) {
 // ---------------------------------------------------------------------------
 
 async function statusOf(cfg) {
-  const [probe, listenerPid, pidRecord] = await Promise.all([httpProbe(cfg), listenerPidOf(cfg.port), readPidFile(cfg)]);
+  const [probe, portLookup, pidRecord] = await Promise.all([httpProbe(cfg), listenerPidOf(cfg.port), readPidFile(cfg)]);
+  const listenerPid = portLookup.pid;
   const degraded = [];
+  // `listenerPidOf` tells "no listener" (pid null, known) from "could not look"
+  // (known false). Without that distinction a missing netstat/lsof would read
+  // as an empty port and a foreign server would quietly become invisible.
+  if (!portLookup.known) degraded.push('port-inspection');
   let managed = null;
   if (pidRecord) {
     if (await processAlive(pidRecord.pid)) {
       const { command, known } = await commandOfPid(pidRecord.pid);
-      if (!known) degraded.push('process-inspection');
+      if (!known && !degraded.includes('process-inspection')) degraded.push('process-inspection');
       // Two independent ways to accept our own process, because only *foreign*
       // processes need the strict argv match:
-      //   - ps is unavailable: the pidfile is our own claim and the pid is alive;
+      //   - command inspection is unavailable: the pidfile is our own claim and
+      //     the pid is alive;
       //   - the pidfile's pid is the port's listener: this plugin spawned it,
       //     even if its argv is exotic enough for looksLikeDshWeb to decline.
       const ownsPort = listenerPid !== null && listenerPid === pidRecord.pid;
@@ -629,12 +1106,13 @@ async function statusOf(cfg) {
     listener = { pid: listenerPid, command };
   }
   const foreign = Boolean(probe.listening && (!managed || (listener && listener.pid !== managed.pid)));
-  const env = isolatedEnv(cfg);
+  const env = buildIsolatedEnv(cfg);
   const ready = await resolveReadyUrl(cfg, { listening: probe.listening, pid: managed?.pid ?? listener?.pid ?? null });
   return applyRuntimeState(cfg, {
     ok: true,
     plugin: PLUGIN_ID,
     ts: new Date().toISOString(),
+    platform: cfg.platform ?? process.platform,
     target: {
       name: cfg.name,
       host: cfg.host,
@@ -644,12 +1122,21 @@ async function statusOf(cfg) {
       logFile: cfg.logFile,
       command: cfg.command,
     },
+    /** Where each configured value came from: `config` | `env` | `platform`. */
+    config: {
+      sources: cfg.sources ?? {},
+      commandSource: cfg.sources?.command ?? 'platform',
+      pathPrefix: cfg.pathPrefix,
+      graceMs: cfg.graceMs,
+      shell: cfg.shell,
+      pathDelimiter: cfg.pathDelimiter ?? delimiterOf(cfg.platform ?? process.platform),
+    },
     listening: probe.listening,
     httpStatus: probe.httpStatus,
     managed,
     listener,
     foreign,
-    /** Capabilities that fell back or are unavailable (e.g. `ps` denied). */
+    /** Capabilities that fell back or are unavailable (e.g. no way to inspect pids). */
     degraded,
     uptimeSeconds: managed?.startedAt ? Math.max(0, Math.round((Date.now() - Date.parse(managed.startedAt)) / 1000)) : null,
     readyUrl: ready.url,
@@ -658,7 +1145,7 @@ async function statusOf(cfg) {
     readyUrlAt: ready.at,
     isolation: {
       envKeys: Object.keys(env).sort(),
-      pathHead: env.PATH.split(':').slice(0, 3),
+      pathHead: env.PATH.split(cfg.pathDelimiter ?? delimiterOf(cfg.platform ?? process.platform)).slice(0, 3),
       desktopEnvRemoved: true,
     },
   });
@@ -705,7 +1192,7 @@ async function startWebInternal(cfg, { waitMs = cfg.readyTimeoutMs, signal } = {
   }
 
   await appendMarker(cfg, 'start');
-  const env = isolatedEnv(cfg);
+  const env = buildIsolatedEnv(cfg);
   let fd;
   try {
     fd = fs.openSync(cfg.logFile, 'a');
@@ -718,6 +1205,9 @@ async function startWebInternal(cfg, { waitMs = cfg.readyTimeoutMs, signal } = {
       cwd: cfg.profileDir,
       env,
       detached: true, // own session: survives Desktop quit and plugin reload
+      // On Windows `detached` alone gives the child a visible console window;
+      // windowsHide suppresses it (server and its console-inheriting children).
+      windowsHide: true,
       stdio: ['ignore', fd, fd],
     });
   } catch (err) {
@@ -808,7 +1298,36 @@ async function startWeb(cfg, options) {
   return result;
 }
 
-async function stopWeb(cfg, { force = true, graceMs = 12_000, reason } = {}) {
+/**
+ * Ask one process to go away. POSIX sends a real signal; Windows has none, so
+ * `taskkill /T` is the graceful attempt (it also covers the server's own
+ * children) and `taskkill /T /F` the forced one. Returns what was actually
+ * done so `stop` can report it instead of pretending a signal was delivered.
+ */
+async function sendTermination(pid, { force }) {
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(pid, force ? 'SIGKILL' : 'SIGTERM');
+      return force ? 'sigkill' : 'sigterm';
+    } catch {
+      return 'nothing';
+    }
+  }
+  const taskkill = systemBinary('taskkill.exe', [path.join(systemRoot(), 'System32', 'taskkill.exe')]);
+  const args = ['/PID', String(pid), '/T'];
+  if (force) args.push('/F');
+  const { err } = await sh(taskkill, args, 20_000);
+  if (!err) return force ? 'taskkill-force' : 'taskkill';
+  if (!force) return 'nothing';
+  try {
+    process.kill(pid); // Node maps this to TerminateProcess on Windows
+    return 'process-kill';
+  } catch {
+    return 'nothing';
+  }
+}
+
+async function stopWeb(cfg, { force = true, graceMs = cfg.graceMs ?? 12_000, reason } = {}) {
   const status = await statusOf(cfg);
   let target = null;
   let kind = null;
@@ -829,7 +1348,7 @@ async function stopWeb(cfg, { force = true, graceMs = 12_000, reason } = {}) {
   }
 
   await appendMarker(cfg, `stop (${kind}${reason ? `, ${reason}` : ''}) pid=${target}`);
-  try { process.kill(target, 'SIGTERM'); } catch { /* already gone */ }
+  let killMethod = await sendTermination(target, { force: false });
   const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
     if (!(await processAlive(target))) break;
@@ -838,10 +1357,10 @@ async function stopWeb(cfg, { force = true, graceMs = 12_000, reason } = {}) {
   let forced = false;
   if (await processAlive(target)) {
     if (!force) {
-      return { action: 'stop', stopped: false, reason: 'grace-elapsed', pid: target, status: await statusOf(cfg) };
+      return { action: 'stop', stopped: false, reason: 'grace-elapsed', pid: target, killMethod, status: await statusOf(cfg) };
     }
     forced = true;
-    try { process.kill(target, 'SIGKILL'); } catch { /* already gone */ }
+    killMethod = await sendTermination(target, { force: true });
     await delay(500);
   }
   const portDeadline = Date.now() + 5_000;
@@ -851,7 +1370,16 @@ async function stopWeb(cfg, { force = true, graceMs = 12_000, reason } = {}) {
   }
   await removePidFile(cfg);
   clearStartOutcome(cfg);
-  return { action: 'stop', stopped: true, wasRunning: true, pid: target, kind, forced, status: await statusOf(cfg) };
+  return {
+    action: 'stop',
+    stopped: true,
+    wasRunning: true,
+    pid: target,
+    kind,
+    forced,
+    killMethod,
+    status: await statusOf(cfg),
+  };
 }
 
 async function restartWeb(cfg, { waitMs, force, signal } = {}) {
@@ -887,7 +1415,7 @@ function createTool(cfg) {
         lines: { type: 'number', description: 'logs only: trailing lines to return; 200 default, 2000 max.' },
         grep: { type: 'string', description: 'logs only: case-insensitive substring filter.' },
         waitSeconds: { type: 'number', description: 'start and restart only: how long to wait for the port to answer; 90 default, 300 max.' },
-        force: { type: 'boolean', description: 'stop and restart only: send SIGKILL when the 12-second graceful window elapses; default true.' },
+        force: { type: 'boolean', description: 'stop and restart only: escalate to a hard kill (SIGKILL / taskkill /F) when the graceful window elapses — 12s on macOS and Linux, 3s on Windows; default true.' },
       },
       required: ['action'],
       additionalProperties: true,

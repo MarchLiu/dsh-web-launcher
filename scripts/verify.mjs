@@ -5,7 +5,11 @@
  * Covers:
  *   1. registration: the `dsh_web` tool and the six panel routes;
  *   2. the request fence (Desktop proxy, same-origin, hostile origins/hosts);
- *   3. the process-identity matcher that authorises a takeover;
+ *   3. the process-identity matcher that authorises a takeover, including the
+ *      macOS, Linux and Windows boot lines;
+ *   3b. access-URL parsing;
+ *   3c. platform defaults, the config > env > platform layering, the isolated
+ *      environment, and the pid/port output parsers;
  *   4. start failures that must surface fast (missing profile, missing binary);
  *   5. i18n parity: every panel key exists in both languages, and the dictionary
  *      is used through the locale service in one atomic call;
@@ -19,7 +23,19 @@ import fsp from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, looksLikeDshWeb, parseAccessUrls, defaultConfig } from '../index.js';
+import {
+  apply,
+  buildIsolatedEnv,
+  commandFromPs,
+  defaultConfig,
+  delimiterOf,
+  listenerPidFromLinuxNetstat,
+  listenerPidFromLsof,
+  listenerPidFromNetstat,
+  listenerPidFromSs,
+  looksLikeDshWeb,
+  parseAccessUrls,
+} from '../index.js';
 
 const results = [];
 const check = (name, actual, expected) => {
@@ -108,6 +124,11 @@ const accept = [
   ['node /usr/local/lib/node_modules/@deepseek-ai/dsh/bin/dsh.js web --no-open', 'js entry'],
   ['node /x/dsh.js --verbose web', 'flag before subcommand'],
   ['"/opt/homebrew/bin/node" "/x/dsh" "web"', 'quoted argv'],
+  ['node /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web', 'posix package entry'],
+  ['"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\m\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js" web --no-open', 'windows install line'],
+  ['D:\\node\\node.exe D:/node_modules/@deepseek-ai/dsh/lib/bin.js web', 'windows line with forward slashes'],
+  ['dsh.cmd web', 'windows cmd shim'],
+  ['dsh.ps1 web --no-open', 'windows powershell shim'],
 ];
 for (const [cmd, label] of accept) check(`matcher accepts ${label}`, looksLikeDshWeb(cmd), true);
 
@@ -117,6 +138,9 @@ const reject = [
   ['node /x/dsh-web-manager.js start web', 'dsh-web-manager'],
   ['node /x/dsh.js serve --name web', 'web as a flag value'],
   ['/Applications/DSH Desktop.app/Contents/MacOS/DSH Desktop', 'the Desktop app itself'],
+  ['node C:\\Users\\m\\jobs\\dsh-web-launcher\\index.js web', 'this plugin itself'],
+  ['node C:\\tools\\bin.js web', 'a bin.js outside @deepseek-ai/dsh'],
+  ['node C:\\x\\node_modules\\@deepseek-ai\\dsh-web-launcher\\lib\\bin.js web', 'another dsh-* package entry'],
 ];
 for (const [cmd, label] of reject) check(`matcher rejects ${label}`, looksLikeDshWeb(cmd), false);
 
@@ -143,12 +167,154 @@ check('parseAccessUrls strips log punctuation',
   parseAccessUrls('see http://127.0.0.1:3080/?token=abc123).', urlCfg),
   ['http://127.0.0.1:3080/?token=abc123']);
 check('parseAccessUrls ignores text without tokens', parseAccessUrls('no url here', urlCfg), []);
+const probeCfg = defaultConfig({ port: 3999 });
 check('entry file defaults under the dsh run dir',
-  defaultConfig({ port: 3999 }).entryFile,
-  path.join(os.homedir(), '.dsh/run/dsh-web-manager-3999.entry.json'));
+  probeCfg.entryFile,
+  path.join(probeCfg.dshHome, 'run', 'dsh-web-manager-3999.entry.json'));
 check('entry file can be overridden',
   defaultConfig({ port: 3999, entryFile: '~/custom.entry.json' }).entryFile,
   path.join(os.homedir(), 'custom.entry.json'));
+
+// ---------------------------------------------------------------------------
+// 3c. platform defaults, layered overrides, isolated env, output parsers
+// ---------------------------------------------------------------------------
+
+const onlyExisting = (...paths) => (candidate) => paths.includes(candidate);
+
+const darwinCfg = defaultConfig({}, {
+  platform: 'darwin',
+  env: {},
+  exists: onlyExisting('/opt/homebrew/bin/node', '/opt/homebrew/bin/dsh'),
+});
+check('darwin boot command is the homebrew line', darwinCfg.command,
+  ['/opt/homebrew/bin/node', '/opt/homebrew/bin/dsh', 'web', '--no-open']);
+check('darwin PATH prefix is the node bin dir', darwinCfg.pathPrefix, '/opt/homebrew/bin');
+check('darwin shell is zsh', darwinCfg.shell, '/bin/zsh');
+check('darwin graceful window is 12s', darwinCfg.graceMs, 12_000);
+check('darwin PATH delimiter', darwinCfg.pathDelimiter, ':');
+check('darwin command is labelled platform', darwinCfg.sources.command, 'platform');
+
+const linuxCfg = defaultConfig({}, { platform: 'linux', env: {}, exists: () => false });
+check('linux falls back to the PATH dsh', linuxCfg.command, ['dsh', 'web', '--no-open']);
+check('linux PATH prefix', linuxCfg.pathPrefix, '/usr/local/bin');
+check('linux shell is bash', linuxCfg.shell, '/bin/bash');
+check('unknown platforms keep the POSIX shape',
+  defaultConfig({}, { platform: 'freebsd', env: {}, exists: () => false }).shell, '/bin/bash');
+
+const winEnv = {
+  ProgramFiles: 'C:\\Program Files',
+  APPDATA: 'C:\\Users\\verify\\AppData\\Roaming',
+  USERPROFILE: 'C:\\Users\\verify',
+  SystemRoot: 'C:\\Windows',
+  ComSpec: 'C:\\Windows\\system32\\cmd.exe',
+  PATHEXT: '.COM;.EXE;.BAT;.CMD',
+  TEMP: 'C:\\Users\\verify\\AppData\\Local\\Temp',
+  PATH: 'C:\\ProgramData\\dsh-desktop\\bin;C:\\Windows\\system32',
+  DSH_PROFILE: 'leak',
+  DSH_SESSION_ID: 'leak',
+  DSH_WEB_URL: 'leak',
+  NODE_COMPILE_CACHE: 'leak',
+};
+const winNode = path.join(winEnv.ProgramFiles, 'nodejs', 'node.exe');
+const winEntry = path.join(winEnv.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+const winCfg = defaultConfig({}, {
+  platform: 'win32',
+  env: winEnv,
+  exists: onlyExisting(winNode, winEntry),
+  electron: true,
+  execPath: 'C:\\Program Files\\DeepSeek Harness\\DeepSeek Harness.exe',
+});
+check('win32 boot command runs the package entry', winCfg.command, [winNode, winEntry, 'web', '--no-open']);
+check('win32 boot command never spawns the Electron binary', winCfg.command[0], winNode);
+check('win32 PATH prefix is the node directory', winCfg.pathPrefix, path.dirname(winNode));
+check('win32 has no POSIX shell', winCfg.shell, null);
+check('win32 graceful window is short', winCfg.graceMs, 3_000);
+check('win32 PATH delimiter', winCfg.pathDelimiter, ';');
+
+const winIsolated = buildIsolatedEnv(winCfg, { platform: 'win32', env: winEnv });
+check('windows env carries the essentials',
+  ['SystemRoot', 'ComSpec', 'PATHEXT', 'USERPROFILE', 'TEMP', 'APPDATA'].every((key) => typeof winIsolated[key] === 'string'), true);
+check('windows PATH keeps its delimiter and drops the Desktop bin dir',
+  winIsolated.PATH.includes(';') && !/dsh[- ]?desktop/i.test(winIsolated.PATH), true);
+check('windows env has no POSIX SHELL', 'SHELL' in winIsolated, false);
+check('isolated env never inherits harness variables',
+  ['DSH_PROFILE', 'DSH_SESSION_ID', 'DSH_WEB_URL', 'NODE_COMPILE_CACHE'].some((key) => key in winIsolated), false);
+
+const posixIsolated = buildIsolatedEnv(darwinCfg, {
+  platform: 'darwin',
+  env: { PATH: '/usr/bin:/bin', DSH_SESSION_ID: 'leak', LANG: 'zh_CN.UTF-8' },
+});
+check('posix env keeps SHELL/TERM/LANG',
+  [posixIsolated.SHELL, posixIsolated.TERM, posixIsolated.LANG],
+  ['/bin/zsh', 'xterm-256color', 'zh_CN.UTF-8']);
+check('posix PATH uses the : delimiter', posixIsolated.PATH, '/opt/homebrew/bin:/usr/bin:/bin');
+check('posix env drops harness variables', 'DSH_SESSION_ID' in posixIsolated, false);
+
+// The installation overrides the platform default; the env layer sits between.
+const layered = defaultConfig(
+  { pathPrefix: '', command: ['C:/node.exe', '/x/bin.js', 'web'], port: 3199, extraEnv: { EXTRA_A: '1' } },
+  {
+    platform: 'win32',
+    env: {
+      ...winEnv,
+      DSH_WEB_MANAGER_PORT: '4555',
+      DSH_WEB_MANAGER_PATH_PREFIX: '/from-env',
+      DSH_WEB_MANAGER_COMMAND: '["/e/node","/e/dsh","web"]',
+      DSH_WEB_MANAGER_EXTRA_ENV: '{"EXTRA_A":"env","EXTRA_B":"2"}',
+    },
+    exists: onlyExisting(winNode, winEntry),
+  },
+);
+check('config beats the env layer (port)', layered.port, 3199);
+check('config beats the env layer (command)', layered.command, ['C:/node.exe', '/x/bin.js', 'web']);
+check('an empty string is a real override, not a fallback', layered.pathPrefix, '');
+check('sources name the winning layer',
+  [layered.sources.port, layered.sources.command, layered.sources.pathPrefix],
+  ['config', 'config', 'config']);
+check('extraEnv merges config over env', layered.extraEnv, { EXTRA_A: '1', EXTRA_B: '2' });
+
+const envOnly = defaultConfig({}, {
+  platform: 'linux',
+  env: {
+    DSH_WEB_MANAGER_PORT: '4555',
+    DSH_WEB_MANAGER_COMMAND: '["/e/node","/e/dsh","web"]',
+    DSH_WEB_MANAGER_GRACE_MS: '2000',
+    DSH_WEB_MANAGER_ALLOW_FOREIGN_TAKEOVER: 'false',
+  },
+  exists: () => false,
+});
+check('env layer supplies the command', envOnly.command, ['/e/node', '/e/dsh', 'web']);
+check('env layer supplies the port', envOnly.port, 4555);
+check('env layer supplies the graceful window', envOnly.graceMs, 2_000);
+check('env layer can disable takeover', envOnly.allowForeignTakeover, false);
+check('env layer is labelled as env', [envOnly.sources.command, envOnly.sources.port], ['env', 'env']);
+check('a malformed DSH_WEB_MANAGER_COMMAND is ignored', defaultConfig({}, {
+  platform: 'linux',
+  env: { DSH_WEB_MANAGER_COMMAND: '{not json' },
+  exists: () => false,
+}).command, ['dsh', 'web', '--no-open']);
+
+// Parsers behind the inspection tools: pure functions over each OS's output.
+check('lsof pid', listenerPidFromLsof('42704\n'), 42_704);
+const NETSTAT_WIN = [
+  '  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       944',
+  '  TCP    127.0.0.1:3080         0.0.0.0:0              LISTENING       42704',
+  '  TCP    [::1]:3080             [::]:0                 LISTENING       42705',
+  '  TCP    127.0.0.1:3080         127.0.0.1:52100        ESTABLISHED     42704',
+  '  TCP    127.0.0.1:3081         0.0.0.0:0              LISTENING       999',
+].join('\r\n');
+check('netstat finds the listening pid of the target port', listenerPidFromNetstat(NETSTAT_WIN, 3080), 42_704);
+check('netstat ignores other ports', listenerPidFromNetstat(NETSTAT_WIN, 3081), 999);
+check('netstat reports nothing for an unlistened port', listenerPidFromNetstat(NETSTAT_WIN, 3999), null);
+check('netstat reads IPv6 listeners', listenerPidFromNetstat('  TCP    [::1]:3080   [::]:0   LISTENING   42705', 3080), 42_705);
+check('ss pid',
+  listenerPidFromSs('LISTEN 0 4096 127.0.0.1:3080 0.0.0.0:* users:(("node",pid=42704,fd=20))', 3080), 42_704);
+check('ss ignores other ports',
+  listenerPidFromSs('LISTEN 0 4096 127.0.0.1:3081 0.0.0.0:* users:(("node",pid=1,fd=20))', 3080), null);
+check('linux netstat pid',
+  listenerPidFromLinuxNetstat('tcp 0 0 127.0.0.1:3080 0.0.0.0:* LISTEN 42704/node', 3080), 42_704);
+check('ps command line', commandFromPs('  node /x/dsh web\n'), 'node /x/dsh web');
+check('empty ps output is an empty command', commandFromPs('\n\n'), '');
 
 // ---------------------------------------------------------------------------
 // 4. start failures must be reported quickly, not as a readiness timeout
@@ -318,6 +484,16 @@ const status = statusRes.json();
 check('status has a boolean listening flag', typeof status.listening, 'boolean');
 check('status lists degraded capabilities', Array.isArray(status.degraded), true);
 check('status exposes a panel state', ['running', 'stopped', 'failed', 'foreign'].includes(status.state), true);
+check('status reports the host platform', status.platform, process.platform);
+check('status says which layer chose the boot command',
+  ['config', 'env', 'platform'].includes(status.config?.commandSource), true);
+check('status reports the platform PATH delimiter', status.config?.pathDelimiter, delimiterOf(process.platform));
+check('status keeps a platform-correct PATH head',
+  Array.isArray(status.isolation?.pathHead) && status.isolation.pathHead.every((entry) => typeof entry === 'string' && entry.length > 0),
+  true);
+note(`platform ${process.platform}: state ${status.state}, command from ${status.config?.commandSource}, `
+  + `listener ${status.listener ? `pid ${status.listener.pid}` : 'none'}, `
+  + `inspection ${status.degraded.length ? status.degraded.join('+') : 'available'}`);
 const logs = JSON.parse(await live.tool.execute({ action: 'logs', lines: 5 }, {}));
 check('logs readable', logs.exists, true);
 
