@@ -31,6 +31,7 @@ import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -518,6 +519,12 @@ function readEnvOverrides(env) {
   if (readyTimeoutMs !== undefined) overrides.readyTimeoutMs = readyTimeoutMs;
   const takeover = read('ALLOW_FOREIGN_TAKEOVER');
   if (takeover !== undefined) overrides.allowForeignTakeover = !/^(?:0|false|no|off)$/i.test(takeover);
+  const npmPackage = read('NPM_PACKAGE');
+  if (npmPackage !== undefined) overrides.npmPackage = npmPackage;
+  const npmRegistry = read('NPM_REGISTRY');
+  if (npmRegistry !== undefined) overrides.npmRegistry = npmRegistry;
+  const registryTimeoutMs = read('REGISTRY_TIMEOUT_MS');
+  if (registryTimeoutMs !== undefined) overrides.registryTimeoutMs = registryTimeoutMs;
   const command = json('COMMAND');
   if (Array.isArray(command)) overrides.command = command;
   const extraEnv = json('EXTRA_ENV');
@@ -591,8 +598,10 @@ export function defaultConfig(user = {}, internals = {}) {
 
   // The PATH prefix is where the booted Node binary lives, so a resolved boot
   // command carries its own prefix; a relative command falls back to the
-  // platform's usual bin directory.
-  const head = typeof command[0] === 'string' && path.isAbsolute(command[0]) ? path.dirname(command[0]) : spec.pathPrefix;
+  // platform's usual bin directory. Windows commands need win32 path semantics
+  // even when the Host itself runs on POSIX (tests and remote management).
+  const pathOf = platform === 'win32' ? path.win32 : path.posix;
+  const head = typeof command[0] === 'string' && pathOf.isAbsolute(command[0]) ? pathOf.dirname(command[0]) : spec.pathPrefix;
   const pathPrefix = text('pathPrefix', given.pathPrefix, overrides.pathPrefix, head);
   const extraEnv = {
     ...(overrides.extraEnv ?? {}),
@@ -619,6 +628,11 @@ export function defaultConfig(user = {}, internals = {}) {
     shell: text('shell', given.shell, overrides.shell, spec.shell),
     platform,
     pathDelimiter: delimiterOf(platform),
+    // npm coordinates of the CLI being managed; override both for a fork or a
+    // private mirror.
+    npmPackage: text('npmPackage', given.npmPackage, overrides.npmPackage, '@deepseek-ai/dsh', { trim: true }),
+    npmRegistry: text('npmRegistry', given.npmRegistry, overrides.npmRegistry, 'https://registry.npmjs.org', { trim: true }),
+    registryTimeoutMs: number('registryTimeoutMs', given.registryTimeoutMs, overrides.registryTimeoutMs, 1_000, 30_000, 8_000),
     sources,
   };
 }
@@ -1143,6 +1157,7 @@ async function statusOf(cfg) {
     readyUrlLive: ready.live,
     readyUrlSource: ready.source,
     readyUrlAt: ready.at,
+    update: updateSummaryOf(cfg),
     isolation: {
       envKeys: Object.keys(env).sort(),
       pathHead: env.PATH.split(cfg.pathDelimiter ?? delimiterOf(cfg.platform ?? process.platform)).slice(0, 3),
@@ -1392,6 +1407,290 @@ async function restartWeb(cfg, { waitMs, force, signal } = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// update check: current CLI version vs npm registry
+// ---------------------------------------------------------------------------
+
+const UPDATE_CACHE_TTL_MS = 5 * 60 * 1000; // per target, not per status poll
+const updateCaches = new Map();
+
+function updateCacheOf(cfg) {
+  const key = outcomeKey(cfg);
+  let entry = updateCaches.get(key);
+  if (!entry) {
+    entry = { result: null, at: 0, inflight: null };
+    updateCaches.set(key, entry);
+  }
+  return entry;
+}
+
+const VERSION_RE = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/;
+
+function parseVersion(text) {
+  if (typeof text !== 'string') return null;
+  const match = VERSION_RE.exec(text);
+  return match ? match[1] : null;
+}
+
+function splitSemver(version) {
+  const match = VERSION_RE.exec(typeof version === 'string' ? version : '');
+  if (!match) return null;
+  const [main, pre = ''] = match[1].split('-');
+  const nums = main.split('.').map((part) => Number.parseInt(part, 10));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  return { nums, pre };
+}
+
+/**
+ * Numeric semver comparison with proper prerelease ordering
+ * (1.0.0-rc.1 < 1.0.0). Returns negative when a < b. Never throws; an
+ * unparsable side sorts as "older than everything" so bogus versions never
+ * masquerade as the latest.
+ */
+export function compareVersions(a, b) {
+  const sa = splitSemver(a);
+  const sb = splitSemver(b);
+  if (!sa && !sb) return 0;
+  if (!sa) return -1;
+  if (!sb) return 1;
+  for (let i = 0; i < 3; i++) {
+    if (sa.nums[i] !== sb.nums[i]) return sa.nums[i] - sb.nums[i];
+  }
+  if (!sa.pre && !sb.pre) return 0;
+  if (!sa.pre) return 1; // a release outranks any of its own prereleases
+  if (!sb.pre) return -1;
+  const pa = sa.pre.split('.');
+  const pb = sb.pre.split('.');
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if (pa[i] === undefined) return -1;
+    if (pb[i] === undefined) return 1;
+    const na = /^\d+$/.test(pa[i]) ? Number(pa[i]) : NaN;
+    const nb = /^\d+$/.test(pb[i]) ? Number(pb[i]) : NaN;
+    if (Number.isFinite(na) && Number.isFinite(nb)) {
+      if (na !== nb) return na - nb;
+    } else if (Number.isFinite(na) !== Number.isFinite(nb)) {
+      return Number.isFinite(na) ? -1 : 1; // numeric identifiers sort before alphanumeric
+    } else if (pa[i] !== pb[i]) {
+      return pa[i] < pb[i] ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/** Walk up from `start` until a directory containing package.json is found. */
+function packageDirOf(start) {
+  let dir = start;
+  for (let i = 0; i < 8; i++) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+    if (path.basename(dir) === 'node_modules') return null;
+    if (fs.existsSync(path.join(dir, 'package.json'))) return dir;
+  }
+  return null;
+}
+
+/**
+ * Version of the npm package that owns `exe`. The Homebrew layout is a
+ * symlink (`/opt/homebrew/bin/dsh -> ../lib/node_modules/@deepseek-ai/dsh/lib/bin.js`),
+ * so resolve it first; a `bin` script may further `require` the real entry,
+ * which is why the walk-up uses realpath'd candidates.
+ */
+async function versionFromExecutable(exe, npmPackage) {
+  let real;
+  try {
+    real = await fsp.realpath(exe);
+  } catch {
+    return null;
+  }
+  const candidates = [real];
+  try {
+    const head = await fsp.readFile(real, 'utf8').then((text) => text.slice(0, 4096));
+    for (const match of head.matchAll(/require\(['"]([^'"]+)['"]\)/g)) {
+      const rel = match[1];
+      if (!rel.startsWith('.')) continue;
+      const target = await fsp.realpath(path.join(path.dirname(real), rel)).catch(() => null);
+      if (target) candidates.push(target);
+    }
+  } catch { /* not a text js shim — a compiled binary or unreadable */ }
+  for (const candidate of candidates) {
+    const dir = packageDirOf(candidate);
+    if (!dir) continue;
+    try {
+      const pkg = JSON.parse(await fsp.readFile(path.join(dir, 'package.json'), 'utf8'));
+      if (pkg?.name !== npmPackage) continue; // guard against walking into a dependency
+      return { version: typeof pkg.version === 'string' ? pkg.version : null, packageDir: dir, executable: real };
+    } catch { /* keep walking */ }
+  }
+  return null;
+}
+
+/**
+ * Which `dsh` binary the managed server actually uses. The managed command is
+ * the primary source — its PATH is constructed item by item, so the shell's
+ * `dsh` is not necessarily the web server's `dsh`. Resolution order:
+ *   1. a `dsh`/`dsh.js` token inside cfg.command;
+ *   2. `which dsh` against the isolated environment's PATH;
+ *   3. the process command line of the listener (foreign boots).
+ */
+async function resolveDshExe(cfg, status) {
+  const command = Array.isArray(cfg.command) ? cfg.command : [];
+  const token = command.find((part) => DSH_ENTRY.test(path.basename(part)));
+  if (token && token.includes('/') && fs.existsSync(token)) return token;
+  const env = buildIsolatedEnv(cfg);
+  const probe = await new Promise((resolve) => {
+    execFile('which', ['dsh'], { env: { ...env }, timeout: 5_000, encoding: 'utf8' }, (err, stdout) => {
+      resolve(err ? '' : String(stdout).trim().split('\n')[0] ?? '');
+    });
+  });
+  if (probe && fs.existsSync(probe)) return probe;
+  // The running listener's own command line is the last witness — it covers
+  // foreign boots whose spawn config we never controlled. (The managed record
+  // keeps an argv array, not a command string, and duplicates cfg.command.)
+  const cmd = status?.listener?.command;
+  if (typeof cmd === 'string' && cmd) {
+    const argv = cmd.trim().split(/\s+/).map((t) => t.replace(/^["']+|["']+$/g, ''));
+    const hit = argv.find((part) => part.includes('/') && DSH_ENTRY.test(path.basename(part)));
+    if (hit && fs.existsSync(hit)) return hit;
+  }
+  return token && token.includes('/') ? token : null;
+}
+
+async function detectCurrentVersion(cfg, status) {
+  const exe = await resolveDshExe(cfg, status);
+  if (exe) {
+    const hit = await versionFromExecutable(exe, cfg.npmPackage);
+    if (hit?.version) {
+      return { version: hit.version, executable: exe, packageDir: hit.packageDir, method: 'package-json' };
+    }
+    const probe = await sh(exe, ['--version'], 5_000);
+    const version = parseVersion(probe.stdout) ?? parseVersion(probe.stderr);
+    if (version) return { version, executable: exe, packageDir: hit?.packageDir ?? null, method: 'cli --version' };
+    return { version: null, executable: exe, packageDir: hit?.packageDir ?? null, method: null };
+  }
+  return { version: null, executable: null, packageDir: null, method: null };
+}
+
+/** One GET against the npm registry; resolves the latest dist-tag or throws. */
+function fetchLatestVersion(cfg) {
+  return new Promise((resolve, reject) => {
+    const encoded = cfg.npmPackage.startsWith('@')
+      ? cfg.npmPackage.replace('/', '%2f')
+      : cfg.npmPackage;
+    const request = https.get(`${cfg.npmRegistry}/${encoded}`, { timeout: cfg.registryTimeoutMs }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 4_000_000) request.destroy(new Error('registry response too large'));
+      });
+      res.on('end', () => {
+        if (res.statusCode === 404) return reject(new Error(`package ${cfg.npmPackage} not found on registry`));
+        if (res.statusCode !== 200) return reject(new Error(`registry HTTP ${res.statusCode}`));
+        try {
+          const data = JSON.parse(body);
+          const version = data?.['dist-tags']?.latest;
+          if (typeof version !== 'string' || !version) return reject(new Error('registry answer has no dist-tags.latest'));
+          resolve(version);
+        } catch (err) {
+          reject(new Error(`unparseable registry response: ${err?.message ?? err}`));
+        }
+      });
+      res.on('error', reject);
+    });
+    request.on('timeout', () => request.destroy(new Error(`registry timeout after ${cfg.registryTimeoutMs}ms`)));
+    request.on('error', reject);
+  });
+}
+
+async function checkUpdateNow(cfg) {
+  const checkedAt = new Date().toISOString();
+  const status = await statusOf(cfg);
+  const current = await detectCurrentVersion(cfg, status);
+  const base = {
+    action: 'check-update',
+    ok: true,
+    checkedAt,
+    package: cfg.npmPackage,
+    registry: cfg.npmRegistry,
+    currentVersion: current.version,
+    executable: current.executable,
+    packageDir: current.packageDir,
+  };
+  if (!current.version) {
+    return {
+      ...base,
+      state: 'unknown-current',
+      latestVersion: null,
+      updateAvailable: null,
+      error: current.executable
+        ? `could not read a version from ${current.executable}`
+        : 'no dsh executable found in the managed command or PATH',
+    };
+  }
+  let latest;
+  try {
+    latest = await fetchLatestVersion(cfg);
+  } catch (err) {
+    return {
+      ...base,
+      state: 'check-failed',
+      latestVersion: null,
+      updateAvailable: null,
+      error: err?.message ?? String(err),
+    };
+  }
+  const cmp = compareVersions(current.version, latest);
+  return {
+    ...base,
+    state: cmp < 0 ? 'update-available' : 'up-to-date',
+    latestVersion: latest,
+    updateAvailable: cmp < 0,
+    error: null,
+  };
+}
+
+/**
+ * TTL-cached facade. `force` bypasses the cache; concurrent callers share one
+ * in-flight probe so a panel refresh storm never hammers the registry.
+ * A failed check is still cached — repeated clicking should not turn into a
+ * retry loop against an unreachable network, only `force` retries early.
+ */
+export async function checkUpdate(cfg, { force = false } = {}) {
+  const cache = updateCacheOf(cfg);
+  const fresh = cache.result && Date.now() - cache.at < UPDATE_CACHE_TTL_MS;
+  if (!force && fresh) {
+    return { ...cache.result, cached: true, cacheAgeSeconds: Math.round((Date.now() - cache.at) / 1000) };
+  }
+  if (!force && cache.inflight) return cache.inflight;
+  const probe = (async () => {
+    const result = await checkUpdateNow(cfg);
+    cache.result = result;
+    cache.at = Date.now();
+    cache.inflight = null;
+    return { ...result, cached: false };
+  })();
+  if (!force) {
+    cache.inflight = probe.catch(() => null);
+    return probe;
+  }
+  return probe;
+}
+
+/** Cached result only (or null before the first check) — used to annotate status. */
+function updateSummaryOf(cfg) {
+  const cache = updateCacheOf(cfg);
+  if (!cache.result) return null;
+  return {
+    state: cache.result.state,
+    currentVersion: cache.result.currentVersion,
+    latestVersion: cache.result.latestVersion,
+    updateAvailable: cache.result.updateAvailable,
+    checkedAt: cache.result.checkedAt,
+    cached: true,
+    cacheAgeSeconds: Math.round((Date.now() - cache.at) / 1000),
+  };
+}
+// ---------------------------------------------------------------------------
 // agent tool
 // ---------------------------------------------------------------------------
 
@@ -1406,16 +1705,19 @@ function createTool(cfg) {
       'and returned even after a stop as the last known address with readyUrlLive=false); start spawns the ' +
       'server detached with an isolated environment; ' +
       'stop terminates the managed process, or a foreign listener only when its command line matches `dsh web`; ' +
-      'restart performs stop then start; logs tails the server log. ' +
+      'restart performs stop then start; logs tails the server log; ' +
+      'check-update compares the version of the dsh binary the managed server actually uses against the npm ' +
+      'registry and reports up-to-date / update-available / check-failed (TTL-cached for 5 minutes, ' +
+      'pass force=true to bypass). ' +
       'After start or restart, read the returned access URL \u2014 the ?token= changes between boots.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'start', 'stop', 'restart', 'logs'], description: 'Operation to perform.' },
+        action: { type: 'string', enum: ['status', 'start', 'stop', 'restart', 'logs', 'check-update'], description: 'Operation to perform.' },
         lines: { type: 'number', description: 'logs only: trailing lines to return; 200 default, 2000 max.' },
         grep: { type: 'string', description: 'logs only: case-insensitive substring filter.' },
         waitSeconds: { type: 'number', description: 'start and restart only: how long to wait for the port to answer; 90 default, 300 max.' },
-        force: { type: 'boolean', description: 'stop and restart only: escalate to a hard kill (SIGKILL / taskkill /F) when the graceful window elapses — 12s on macOS and Linux, 3s on Windows; default true.' },
+        force: { type: 'boolean', description: 'stop and restart only: escalate to a hard kill (SIGKILL / taskkill /F) when the graceful window elapses — 12s on macOS and Linux, 3s on Windows; default true. check-update only: bypass the 5-minute result cache; default false.' },
       },
       required: ['action'],
       additionalProperties: true,
@@ -1426,7 +1728,7 @@ function createTool(cfg) {
     },
     async execute(args, exec) {
       const action = args?.action;
-      if (!['status', 'start', 'stop', 'restart', 'logs'].includes(action)) {
+      if (!['status', 'start', 'stop', 'restart', 'logs', 'check-update'].includes(action)) {
         throw new Error(`dsh_web: unknown action ${JSON.stringify(action)}`);
       }
       const waitMs = clampInt(args?.waitSeconds, 5, 300, 90) * 1000;
@@ -1442,6 +1744,8 @@ function createTool(cfg) {
           return JSON.stringify(await stopWeb(cfg, { force: args?.force !== false }));
         case 'restart':
           return JSON.stringify(await restartWeb(cfg, { waitMs, force: args?.force !== false, signal }));
+        case 'check-update':
+          return JSON.stringify(await checkUpdate(cfg, { force: args?.force === true }));
         default:
           throw new Error(`dsh_web: unhandled action ${JSON.stringify(action)}`);
       }
@@ -1626,6 +1930,19 @@ function mountRoutes(ctx, cfg) {
             waitMs: clampInt(body?.waitSeconds, 5, 300, 90) * 1000,
             force: body?.force !== false,
           });
+          sendJson(res, 200, result);
+        }),
+      },
+      {
+        kind: 'exact',
+        path: `${ROUTE_ROOT}/api/check-update`,
+        handler: wrapped(async (req, res) => {
+          // GET answers the cached probe (or the first one); POST with
+          // {"force": true} bypasses the 5-minute TTL — the panel's manual
+          // button. A registry failure is a 200 with state=check-failed,
+          // because the endpoint itself worked.
+          const body = req.method === 'POST' && typeof req.on === 'function' ? await readBody(req) : {};
+          const result = await checkUpdate(cfg, { force: body?.force === true });
           sendJson(res, 200, result);
         }),
       },

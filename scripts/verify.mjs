@@ -27,6 +27,7 @@ import {
   apply,
   buildIsolatedEnv,
   commandFromPs,
+  compareVersions,
   defaultConfig,
   delimiterOf,
   listenerPidFromLinuxNetstat,
@@ -72,9 +73,10 @@ const makeCtx = () => instanceWith({});
 
 const live = makeCtx();
 check('tool registered', live.tool !== undefined, true);
-check('tool actions', [...(live.tool?.parameters?.properties?.action?.enum ?? [])], ['status', 'start', 'stop', 'restart', 'logs']);
-check('route count', live.routes.length, 6);
+check('tool actions', [...(live.tool?.parameters?.properties?.action?.enum ?? [])], ['status', 'start', 'stop', 'restart', 'logs', 'check-update']);
+check('route count', live.routes.length, 7);
 check('route paths', live.routes.map((r) => r.path).sort(), [
+  '/dsh-web-manager/api/check-update',
   '/dsh-web-manager/api/health',
   '/dsh-web-manager/api/logs',
   '/dsh-web-manager/api/restart',
@@ -420,6 +422,55 @@ try {
 } finally {
   if (fakeServer.listening) await stopFakeServer();
   await fsp.rm(entryTmp, { recursive: true, force: true }).catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// 4c. update check: semver ordering and graceful registry failure
+// ---------------------------------------------------------------------------
+
+for (const [a, b, sign, label] of [
+  ['1.0.0', '1.0.1', -1, 'patch bump'],
+  ['1.0.0', '1.0.0', 0, 'equal'],
+  ['1.1.0', '1.0.9', 1, 'minor outranks patch'],
+  ['0.3.0-rc.1', '0.3.0-rc.2', -1, 'prerelease numbers'],
+  ['0.3.0-rc.2', '0.3.0', -1, 'release outranks its prereleases'],
+  ['1.0.0-alpha', '1.0.0-alpha.1', -1, 'shorter prerelease sorts first'],
+  ['1.0.0-alpha.1', '1.0.0-alpha.beta', -1, 'numeric before alphanumeric'],
+]) {
+  const cmp = Math.sign(compareVersions(a, b));
+  check(`compareVersions ${label} (${a} vs ${b})`, cmp, sign);
+}
+
+// A registry URL that can never answer: the probe must degrade to a
+// check-failed result (200, never a 500) and not take out the route.
+{
+  const noNet = instanceWith({
+    port: 45997,
+    profileDir: os.tmpdir(),
+    npmRegistry: 'http://127.0.0.1:9',
+    registryTimeoutMs: 800,
+  });
+  const res = await call(noNet.routes, '/dsh-web-manager/api/check-update', { method: 'POST' });
+  check('check-update never 500s on registry failure', res.status, 200);
+  const probe = res.json();
+  check('check-update failure degrades to a state', probe.state === 'check-failed' || probe.state === 'unknown-current', true);
+  check('check-update carries the package name', probe.package, '@deepseek-ai/dsh');
+  check('check-update carries an error message', typeof probe.error === 'string' && probe.error.length > 0, true);
+  const again = await call(noNet.routes, '/dsh-web-manager/api/check-update');
+  check('check-update result is TTL-cached', again.json().cached, true);
+  // The fake-req harness cannot carry a JSON body, so exercise the force
+  // semantics directly: force=true must answer uncached even inside the TTL.
+  const { checkUpdate } = await import('../index.js');
+  const cfg = defaultConfig({
+    port: 45997, profileDir: os.tmpdir(),
+    npmRegistry: 'http://127.0.0.1:9', registryTimeoutMs: 800,
+  });
+  await checkUpdate(cfg, {});
+  const cachedAgain = await checkUpdate(cfg, {});
+  check('checkUpdate reuses the TTL cache', cachedAgain.cached, true);
+  const forced = await checkUpdate(cfg, { force: true });
+  check('check-update force bypasses the cache', forced.cached, false);
+  note(`check-update probe outcome against the dead registry: state=${probe.state}, current=${probe.currentVersion ?? 'unknown'}`);
 }
 
 // ---------------------------------------------------------------------------

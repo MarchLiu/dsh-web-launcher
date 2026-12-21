@@ -71,6 +71,21 @@ window.__ModuleLoader__.load({
         'log.empty': 'No log lines.',
         'log.truncated': 'Log is large; showing the last 1 MB.',
         'error.prefix': 'Request failed: ',
+        'update.title': 'Update check',
+        'btn.checkUpdate': 'Check update',
+        'update.checking': 'Checking…',
+        'update.upToDate': 'Up to date',
+        'update.available': 'Update available',
+        'update.failed': 'Check failed',
+        'update.unknown': 'Version unknown',
+        'update.unchecked': 'Not checked yet — press the button to compare with the npm registry.',
+        'update.latestIs': 'New version available',
+        'update.current': 'Current',
+        'update.latest': 'Latest',
+        'update.checkedAt': 'Checked',
+        'update.cached': 'cached result — press again to force a fresh registry probe',
+        'update.howTo': 'Upgrade the CLI itself, then Restart here. The managed server does not pick it up until the process restarts.',
+        'update.error': 'The check itself failed (network or registry); the server keeps running.',
       },
       zh: {
         'panel.label': 'Web 管理器',
@@ -125,6 +140,21 @@ window.__ModuleLoader__.load({
         'log.empty': '暂无日志。',
         'log.truncated': '日志较大，仅显示最后 1 MB。',
         'error.prefix': '请求失败：',
+        'update.title': '更新检查',
+        'btn.checkUpdate': '检查更新',
+        'update.checking': '检查中…',
+        'update.upToDate': '已是最新',
+        'update.available': '有新版本',
+        'update.failed': '检查失败',
+        'update.unknown': '版本未知',
+        'update.unchecked': '尚未检查——点击按钮与 npm registry 比较。',
+        'update.latestIs': '有新版本可用',
+        'update.current': '当前版本',
+        'update.latest': '最新版本',
+        'update.checkedAt': '检查时间',
+        'update.cached': '缓存结果——再次点击可强制重新查询 registry',
+        'update.howTo': '升级 CLI 本体后在这里点「重启」生效；进程不重启不会加载新版本。',
+        'update.error': '检查本身失败（网络或 registry 问题），不影响服务运行。',
       },
     };
 
@@ -154,6 +184,8 @@ window.__ModuleLoader__.load({
 .dswm-entry-badge.live{color:var(--dsw-alias-state-success-primary);border-color:var(--dsw-alias-state-success-primary);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);}
 .dswm-entry-badge.pending{color:var(--dsw-alias-state-warn-primary);border-color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent);}
 .dswm-entry-badge.offline{color:var(--dsw-alias-label-secondary);border-color:var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);}
+.dswm-entry-badge.update{color:var(--dsw-alias-state-warn-primary);border-color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 14%,transparent);}
+.dswm-entry.update{border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 55%,var(--dsw-alias-border-l1));}
 .dswm-entry-tools{display:flex;gap:8px;align-items:center;margin-left:auto;}
 .dswm-entry-url{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.5;word-break:break-all;color:var(--dsw-alias-brand-primary);text-decoration:none;user-select:all;}
 .dswm-entry-url:hover{text-decoration:underline;}
@@ -396,6 +428,9 @@ a.dswm-btn{display:inline-flex;align-items:center;text-decoration:none;}
       const [grep, setGrep] = React.useState('');
       const [autoRefresh, setAutoRefresh] = React.useState(true);
       const [copyState, setCopyState] = React.useState('idle');
+      const [updateInfo, setUpdateInfo] = React.useState(null);
+      const [updatePending, setUpdatePending] = React.useState(false);
+      const [updateError, setUpdateError] = React.useState(null);
       const preRef = React.useRef(null);
       const firstLoad = React.useRef(true);
       const copyTimer = React.useRef(null);
@@ -415,6 +450,39 @@ a.dswm-btn{display:inline-flex;align-items:center;text-decoration:none;}
       React.useEffect(() => {
         statusStore.setPanelOpen(true);
         return () => statusStore.setPanelOpen(false);
+      }, []);
+
+      // Cheap cold start: reuse whatever the Host half already probed and
+      // cached server-side. Older Host halves (pre-upgrade) answer 404 here;
+      // that is not an error worth painting.
+      React.useEffect(() => {
+        let cancelled = false;
+        (async () => {
+          try {
+            const data = await callJson(`${ROUTE_ROOT}/check-update`);
+            if (!cancelled && data && data.state) setUpdateInfo(data);
+          } catch { /* endpoint missing on the running generation — the button still retries */ }
+        })();
+        return () => { cancelled = true; };
+      }, []);
+
+      const checkUpdateNow = React.useCallback(async () => {
+        setUpdatePending(true);
+        setUpdateError(null);
+        try {
+          // The button is the user's manual refresh, so it always bypasses
+          // the TTL cache; passive views reuse the cached probe.
+          const data = await callJson(`${ROUTE_ROOT}/check-update`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ force: true }),
+          });
+          setUpdateInfo(data);
+        } catch (err) {
+          setUpdateError(String(err?.message ?? err));
+        } finally {
+          setUpdatePending(false);
+        }
       }, []);
 
       React.useEffect(() => {
@@ -568,7 +636,47 @@ a.dswm-btn{display:inline-flex;align-items:center;text-decoration:none;}
               onClick: () => act('stop', { force: true }),
             }, t('btn.stop')),
             h('button', { className: 'dswm-btn', disabled: working, onClick: () => { statusStore.refresh(); loadLogs(logLines, grep); } }, t('btn.refresh')),
+            h('button', {
+              className: 'dswm-btn', disabled: working || updatePending,
+              onClick: checkUpdateNow, title: t('update.title'),
+            }, updatePending ? t('update.checking') : t('btn.checkUpdate')),
           ]),
+          (() => {
+            const state = updateInfo?.state ?? null;
+            // Same semantic colors as the state machine: green = fine,
+            // amber = attention (a new version), neutral/dashed = idle or failed.
+            const updateBadge = state === 'up-to-date' ? ['live', t('update.upToDate')]
+              : state === 'update-available' ? ['update', t('update.available')]
+              : state === 'check-failed' || state === 'unknown-current' ? ['offline', state === 'check-failed' ? t('update.failed') : t('update.unknown')]
+              : null;
+            const npmPackage = updateInfo?.package || '@deepseek-ai/dsh';
+            const hint = updateError
+              ? `${t('error.prefix')}${updateError}`
+              : !state ? t('update.unchecked')
+                : state === 'check-failed' ? `${t('update.error')}${updateInfo?.error ? ` — ${updateInfo.error}` : ''}`
+                  : state === 'unknown-current' ? (updateInfo?.error ?? t('update.error'))
+                    : state === 'update-available' ? t('update.howTo')
+                      : updateInfo?.cached ? t('update.cached')
+                        : '';
+            const meta = [];
+            if (state) {
+              meta.push(`${t('update.current')}: ${updateInfo.currentVersion ?? '—'}`);
+              if (updateInfo.latestVersion) meta.push(`${t('update.latest')}: ${updateInfo.latestVersion}`);
+              if (updateInfo.checkedAt) meta.push(`${t('update.checkedAt')}: ${new Date(updateInfo.checkedAt).toLocaleString()}`);
+            }
+            return h('div', { className: `dswm-entry ${state === 'update-available' ? 'update' : 'empty'}` }, [
+              h('div', { className: 'dswm-entry-head' }, [
+                h('span', { className: 'dswm-entry-title' }, t('update.title')),
+                updateBadge ? h('span', { className: `dswm-entry-badge ${updateBadge[0]}` }, updateBadge[1]) : null,
+              ]),
+              state === 'update-available'
+                ? h('div', { className: 'dswm-code' }, `npm install -g ${npmPackage}@latest`)
+                : meta.length
+                  ? h('div', { className: 'dswm-sub' }, meta.join('  ·  '))
+                  : null,
+              hint ? h('div', { className: `dswm-entry-hint${updateError ? ' fail' : ''}` }, hint) : null,
+            ]);
+          })(),
         ]),
         error ? h('div', { className: 'dswm-banner', role: 'alert' }, `${t('error.prefix')}${error}`) : null,
         status && phase === 'failed' && status.failure

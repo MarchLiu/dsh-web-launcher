@@ -18,9 +18,37 @@
 
 | 入口 | 说明 |
 |---|---|
-| Agent 工具 `dsh_web` | `status` / `start` / `stop` / `restart` / `logs`，返回 JSON |
+| Agent 工具 `dsh_web` | `status` / `start` / `stop` / `restart` / `logs` / `check-update`，返回 JSON |
 | 侧边栏面板图标 + 中央面板 | 实时状态、常驻访问地址卡片（复制 / 打开）、按钮操作、日志查看器（过滤 / 自动刷新）、降级提示 |
-| HTTP API（仅本机同源） | `/dsh-web-manager/api/{health,status,logs,start,stop,restart}` |
+| HTTP API（仅本机同源） | `/dsh-web-manager/api/{health,status,logs,start,stop,restart,check-update}` |
+
+## 更新检查（check-update）
+
+面板按钮「检查更新」与 `dsh_web` 的 `check-update` 动作比较**实际生效的 dsh CLI**
+与 npm registry 上的最新版本，给出三态结论：
+
+| 状态 | 徽标 | 含义 |
+|---|---|---|
+| `up-to-date` | 绿色「已是最新」 | 当前版本不低于 registry 的 `dist-tags.latest` |
+| `update-available` | 琥珀色「有新版本」 | registry 上有更新版本，卡片给出 `npm install -g @deepseek-ai/dsh@latest` |
+| `check-failed` / `unknown-current` | 灰色「检查失败 / 版本未知」 | 网络/registry 失败，或无法解析本地版本——不影响服务运行 |
+
+- **版本从生效的可执行文件解析**：优先取 spawn 命令里的 `dsh` 路径，再按隔离环境
+  PATH 跑 `which dsh`，最后看监听进程的命令行；对 Homebrew 软链
+  （`/opt/homebrew/bin/dsh -> …/@deepseek-ai/dsh/lib/bin.js`）先 `realpath` 再向上找
+  所属包的 `package.json` 读版本，读不到才回退 `<exe> --version` 的输出。所以哪怕
+  web 进程 PATH 指向别处，也不会拿 Desktop 自己的 dsh 版本充数。
+- **缓存 5 分钟**：结果按目标缓存（`cached: true` 表示命中），面板冷启动复用缓存，
+  避免每次 status 都打 registry；面板按钮与 `force=true` 强制刷新。检查失败的结果
+  同样被缓存——狂点按钮不会对失联的网络形成重试风暴。
+- **注册表可配**：`npmPackage`（默认 `@deepseek-ai/dsh`）与 `npmRegistry`、
+  `registryTimeoutMs` 可在 config 中覆盖，方便私有 mirror。
+
+结果字段：`state`、`currentVersion`、`latestVersion`、`updateAvailable`、
+`executable` / `packageDir`（解析到的二进制与包目录）、`checkedAt`、`cached`、
+`error`。`status` 里也会附带最近一次缓存结果的摘要（`update` 字段，未检查过为 null）。
+
+注意：升级 CLI 后必须**重启**托管进程才会生效——这正是面板把重启按钮放在旁边的原因。
 
 ## 入口地址（重入）
 
@@ -161,8 +189,6 @@ spawn 出的 web 进程：
 ### 插件 `config`（`cordis.patch.yml` 的 `config` 字段，全部可选）
 
 ```yaml
-- id: dsh-web-manager
-  config:
     name: dsh web                     # 面板/结果里显示的名字
     host: 127.0.0.1                   # 探测与监听判定的地址
     port: 3080
@@ -178,6 +204,9 @@ spawn 出的 web 进程：
     allowForeignTakeover: true
     readyTimeoutMs: 90000
     graceMs: 3000                     # 优雅停止窗口，超时后强杀
+    npmPackage: '@deepseek-ai/dsh'    # 更新检查比较的包名
+    npmRegistry: https://registry.npmjs.org  # 更新检查的 registry，可换私有 mirror
+    registryTimeoutMs: 8000           # registry 探测超时（毫秒）
 ```
 
 只改「用哪个 node / 哪个 dsh」时写 `command` + `pathPrefix` 就够，其余默认值跟着命令推导；
@@ -194,6 +223,7 @@ spawn 出的 web 进程：
 | `DSH_WEB_MANAGER_GRACE_MS` / `DSH_WEB_MANAGER_READY_TIMEOUT_MS` | 时间窗口 |
 | `DSH_WEB_MANAGER_ALLOW_FOREIGN_TAKEOVER` | `0`/`false`/`no`/`off` 关闭接管 |
 | `DSH_WEB_MANAGER_EXTRA_ENV` | JSON 对象 |
+| `DSH_WEB_MANAGER_NPM_PACKAGE` / `DSH_WEB_MANAGER_NPM_REGISTRY` / `DSH_WEB_MANAGER_REGISTRY_TIMEOUT_MS` | 更新检查的包名、registry 与超时 |
 
 环境变量里的空值按「未设置」处理（只有配置里的 `''` 才是有效的空覆盖）；JSON 解析失败会记一行
 日志后忽略该变量。
@@ -252,7 +282,8 @@ node scripts/verify.mjs            # 1. 离线自检（不用重启）
 （假服务：日志超长、日志轮转、token 更换、停止后保留）、平台默认值与三层配置覆盖
 （config > env > platform，含 `''` 覆盖与环境变量层）、隔离环境的平台差异、
 `ps`/`lsof`/`ss`/`netstat` 输出解析、快速失败（缺 profile、缺二进制）、启动失败 →
-红色状态、停止清除失败、i18n 键一致性，以及针对真实端口的只读状态/日志。它**不**动线上进程。
+红色状态、停止清除失败、semver 比较（含 prerelease）、更新检查的失败降级与 TTL 缓存、
+i18n 键一致性，以及针对真实端口的只读状态/日志。它**不**动线上进程。
 
 为什么必须重启：宿主按 URL 缓存已加载的 ESM 模块，替换安装只会切换下一代的文件，
 不会热替换正在运行的 Host 半；所以在重启之前，工具与面板跑的都是**上一代**代码。
