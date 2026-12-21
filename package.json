@@ -1,6 +1,6 @@
 {
   "name": "@mars.liu/dsh-web-launcher",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "type": "module",
   "description": "Manage the standalone CLI dsh web server from DSH Desktop on macOS, Linux and Windows: start, stop, restart, status and logs, with an isolated environment and per-platform defaults.",
   "keywords": [
@@ -39,7 +39,9 @@
     "scripts/verify.mjs"
   ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true,
