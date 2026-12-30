@@ -365,10 +365,13 @@ try {
 // ---------------------------------------------------------------------------
 
 const entryTmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-web-entry-verify-'));
-const fake = { token: 'token-one' };
+// Count every successful token exchange: it is the side effect that wrote a
+// new browser-login row per poll in the real server.
+const fake = { token: 'token-one', exchanges: 0 };
 const fakeServer = http.createServer((req, res) => {
   const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
   if (parsed.pathname === '/' && parsed.searchParams.get('token') === fake.token) {
+    fake.exchanges += 1;
     res.writeHead(303, { location: './' });
   } else {
     res.writeHead(401);
@@ -401,11 +404,13 @@ try {
   check('status recovers a URL beyond the old 300-line tail', st.readyUrl, url1);
   check('recovered URL is verified against the live server', st.readyUrlLive, true);
   check('verified URL is persisted to the entry file', JSON.parse(await fsp.readFile(entryFile, 'utf8')).url, url1);
+  check('the first verification is one token exchange', fake.exchanges, 1);
 
   await fsp.writeFile(logFile, 'log rotated, token line gone\n');
   st = (await call(ctx.routes, '/dsh-web-manager/api/status')).json();
   check('entry file keeps the URL when the log rotates', st.readyUrl, url1);
   check('remembered URL is still verified', st.readyUrlLive, true);
+  check('a later poll does not exchange the remembered token again', fake.exchanges, 1);
 
   fake.token = 'token-two';
   const url2 = `http://127.0.0.1:${fakePort}/?token=${fake.token}`;
@@ -414,6 +419,11 @@ try {
   check('a restarted server replaces the remembered URL', st.readyUrl, url2);
   check('the replacement URL is verified live', st.readyUrlLive, true);
   check('entry file follows the new token', JSON.parse(await fsp.readFile(entryFile, 'utf8')).url, url2);
+  check('a replaced token is exchanged exactly once', fake.exchanges, 2);
+
+  st = (await call(ctx.routes, '/dsh-web-manager/api/status')).json();
+  check('polling keeps the replaced URL verified', st.readyUrl, url2);
+  check('polling does not exchange the replaced token again', fake.exchanges, 2);
 
   await stopFakeServer();
   st = (await call(ctx.routes, '/dsh-web-manager/api/status')).json();

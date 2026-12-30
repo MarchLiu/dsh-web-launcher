@@ -59,8 +59,10 @@ Web UI。它不会因为日志变长、Desktop 重启或服务停止而消失。
   300 行，服务跑一阵后地址就丢了）。现在从日志末尾按 1 MB → 4 MB → 16 MB 逐步扩大
   扫描窗口，找到为止。
 - **是真的**：候选地址必须与配置的 host/port 一致，并且真的被服务接受——`dsh web`
-  对有效 token 返回 `303`（并下发会话 cookie），对过期 token 返回 `401`。每次探测都是
-  一次回环 GET，不缓存"仍然有效"的结论，所以重启换了 token 也不会继续显示旧地址。
+  对有效 token 返回 `303`（并下发会话 cookie），对过期 token 返回 `401`。一次有效交换
+  会让服务端登记一次浏览器登录，所以每个「服务器进程 + 地址」只在发现时验证一次并
+  缓存结果；后续状态轮询不再重复交换，重启换了 pid/token 才会重新验证。这样既能发现
+  重启后的新地址，也不会让服务端凭据账本随轮询增长。
 - **记得住**：验证通过的地址写入
   `~/.dsh/run/dsh-web-manager-<port>.entry.json`（`entryFile` 可配置）。Desktop 重启、
   日志轮转、服务停止后都还能读到；它不是 pid 文件，**不参与进程身份判断**。
@@ -73,7 +75,7 @@ Web UI。它不会因为日志变长、Desktop 重启或服务停止而消失。
 | 字段 | 含义 |
 |---|---|
 | `readyUrl` | 当前（或最近一次）访问地址，含 `?token=` |
-| `readyUrlLive` | 该地址是否刚刚被当前监听的服务器验证通过 |
+| `readyUrlLive` | 该地址是否已被当前监听的服务器验证通过（每个进程只验证一次） |
 | `readyUrlSource` | `entry`（来自记忆文件）或 `log`（本轮从日志发现） |
 | `readyUrlAt` | 该地址被首次记录的时间（ISO 字符串） |
 
@@ -250,7 +252,8 @@ POST 还要求来源受信：
 
 - `dsh web` 每次启动的 `?token=` 会变化。状态与工具结果返回的是**经当前服务验证
   通过**的那一条；服务停止后仍保留最近一次地址（`readyUrlLive: false`），方便对照与
-  重新启动，但旧 token 本身已失效。
+  重新启动，但旧 token 本身已失效。验证只在发现新地址时做一次，不会随状态轮询重复
+  交换 token。
 - CLI 通过 npm 升级会覆盖安装目录里的 `@deepseek-ai/dsh/...`（macOS 常见于
   `/opt/homebrew/lib/node_modules/`，Windows 是
   `%APPDATA%\npm\node_modules\@deepseek-ai\dsh\`）；本插件只负责拉起/停止，不修改
@@ -279,7 +282,7 @@ node scripts/verify.mjs            # 1. 离线自检（不用重启）
 
 `scripts/verify.mjs` 覆盖：工具/路由注册、请求栅栏的 8 种来源、`looksLikeDshWeb`
 的接受/拒绝矩阵（含 macOS、Linux、Windows 的真实启动行）、入口地址的解析/验证/记忆
-（假服务：日志超长、日志轮转、token 更换、停止后保留）、平台默认值与三层配置覆盖
+（假服务：日志超长、日志轮转、token 更换、停止后保留，以及轮询不重复交换 token）、平台默认值与三层配置覆盖
 （config > env > platform，含 `''` 覆盖与环境变量层）、隔离环境的平台差异、
 `ps`/`lsof`/`ss`/`netstat` 输出解析、快速失败（缺 profile、缺二进制）、启动失败 →
 红色状态、停止清除失败、semver 比较（含 prerelease）、更新检查的失败降级与 TTL 缓存、

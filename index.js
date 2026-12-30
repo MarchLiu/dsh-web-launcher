@@ -879,6 +879,48 @@ function probeAccessUrl(cfg, rawUrl, timeoutMs = 1500) {
   });
 }
 
+/**
+ * Verification results for `?token=` URLs, keyed by server process and full
+ * URL (the token is part of the URL).
+ *
+ * A valid token GET is not a read-only health check: `dsh web` answers it with
+ * a 303 and persists a fresh browser login for that exchange (a new
+ * device-credential row). Probing the same URL on every status poll therefore
+ * made that ledger grow once per poll. A launch token belongs to exactly one
+ * server process, so the answer for one (pid, URL) pair cannot change while
+ * that process lives: ask once and remember it. A restart changes the pid and
+ * the token, which is exactly what invalidates the verdict. Even a timed-out
+ * probe is cached, because the exchange may still complete server-side and
+ * mint the login after the client gave up.
+ */
+const accessUrlVerdicts = new Map();
+const ACCESS_URL_VERDICT_LIMIT = 64;
+
+async function accessUrlUsable(cfg, url, pid) {
+  const key = `${pid ?? 'unknown'}\n${url}`;
+  const known = accessUrlVerdicts.get(key);
+  if (known !== undefined) return known;
+  const ok = await probeAccessUrl(cfg, url);
+  accessUrlVerdicts.set(key, ok);
+  if (accessUrlVerdicts.size > ACCESS_URL_VERDICT_LIMIT) {
+    accessUrlVerdicts.delete(accessUrlVerdicts.keys().next().value);
+  }
+  return ok;
+}
+
+/**
+ * A boot line in the tail that is newer than the remembered URL. The full log
+ * is only scanned when no verified entry exists; this small tail check keeps
+ * status cheap while still noticing a token replacement that kept the same
+ * listener pid.
+ */
+async function newerLoggedAccessUrl(cfg, currentUrl) {
+  const tail = await readTailText(cfg.logFile, 64 * 1024);
+  if (!tail?.text) return null;
+  const [newest] = parseAccessUrls(tail.text, cfg);
+  return newest && newest !== currentUrl ? newest : null;
+}
+
 function entryFileIsUsable(data, cfg) {
   return Boolean(data)
     && typeof data.url === 'string'
@@ -953,14 +995,19 @@ async function resolveReadyUrl(cfg, { listening, pid } = {}) {
       : { url: null, live: false, source: null, at: null };
   }
   if (entry?.url && (pid == null || entry.pid == null || entry.pid === pid)) {
-    if (await probeAccessUrl(cfg, entry.url)) {
+    if (await accessUrlUsable(cfg, entry.url, pid)) {
       if (entry.pid == null && Number.isInteger(pid)) await writeEntry(cfg, { url: entry.url, pid });
+      const newer = await newerLoggedAccessUrl(cfg, entry.url);
+      if (newer && await accessUrlUsable(cfg, newer, pid)) {
+        await writeEntry(cfg, { url: newer, pid });
+        return { url: newer, live: true, source: 'log', at: new Date().toISOString() };
+      }
       return { url: entry.url, live: true, source: 'entry', at: entry.seenAt };
     }
   }
   const candidates = await accessUrlCandidates(cfg);
   for (const url of candidates) {
-    if (!(await probeAccessUrl(cfg, url))) continue;
+    if (!(await accessUrlUsable(cfg, url, pid))) continue;
     await writeEntry(cfg, { url, pid });
     return { url, live: true, source: 'log', at: new Date().toISOString() };
   }
@@ -974,12 +1021,12 @@ async function ensureReadyUrl(cfg, pid, { timeoutMs = 10_000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const entry = await readEntry(cfg);
-    if (entry?.url && (entry.pid == null || entry.pid === pid) && await probeAccessUrl(cfg, entry.url)) {
+    if (entry?.url && (entry.pid == null || entry.pid === pid) && await accessUrlUsable(cfg, entry.url, pid)) {
       if (entry.pid == null) await writeEntry(cfg, { url: entry.url, pid });
       return entry.url;
     }
     for (const url of await accessUrlCandidates(cfg)) {
-      if (await probeAccessUrl(cfg, url)) {
+      if (await accessUrlUsable(cfg, url, pid)) {
         await writeEntry(cfg, { url, pid });
         return url;
       }
